@@ -17,10 +17,10 @@ import (
 const (
 	xrayModulePath         = "github.com/xtls/xray-core"
 	xrayReplacementPath    = "github.com/laoxiechuzheng/Xray-core"
-	xrayReplacementVersion = "v1.260327.0-laoxie.1"
+	xrayReplacementVersion = "v1.261109.0-laoxie.1"
 	taskImportPath         = "github.com/xtls/xray-core/common/task"
 	taskLaunchNeedle       = "for _, task := range tasks {\n\t\t<-s.Wait()\n\t\tgo func(f func() error) {\n\t\t\terr := f()"
-	backgroundCancelNeedle = "context.WithCancel(context.Background())"
+	backgroundNeedle       = "context.Background()"
 )
 
 var outboundDirectories = []string{
@@ -34,6 +34,7 @@ var outboundDirectories = []string{
 	"proxy/hysteria",
 	"proxy/wireguard",
 	"proxy/dns",
+	"proxy/masque",
 	"proxy/shadowsocks_2022",
 }
 
@@ -98,7 +99,7 @@ func prepareBuildModule(projectDir, dependencyDir string) (string, error) {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("overlay output must be a regular directory: %s", outputDir)
 	}
-	// Go 1.26 rejects overlays beneath GOMODCACHE. Stage the locked source
+	// Go rejects overlays beneath GOMODCACHE. Stage the locked source
 	// and use a derived modfile without changing project pins or the cache.
 	shadow, err := os.MkdirTemp(outputDir, "source-")
 	if err != nil {
@@ -204,7 +205,7 @@ func patchOutboundSource(source []byte) ([]byte, error) {
 			taskName = spec.Name.Name
 		}
 	}
-	calls := backgroundCancelCalls(file)
+	calls := timeoutBackgroundCalls(file)
 	if len(calls) == 0 {
 		return nil, fmt.Errorf("outbound source has no pinned background cancellation call")
 	}
@@ -212,12 +213,12 @@ func patchOutboundSource(source []byte) ([]byte, error) {
 	for _, call := range calls {
 		start := fset.Position(call.Pos()).Offset
 		end := fset.Position(call.End()).Offset
-		if string(source[start:end]) != backgroundCancelNeedle {
+		if string(source[start:end]) != backgroundNeedle {
 			return nil, fmt.Errorf("outbound cancellation call does not match the pinned source")
 		}
 		edits = append(edits, sourceEdit{
 			start: start, end: end,
-			text: "context.WithCancel(" + taskName + ".DetachContext(ctx))",
+			text: taskName + ".DetachContext(ctx)",
 		})
 	}
 	if !hasTaskImport {
@@ -295,7 +296,7 @@ func generateOverlay(projectDir, dependencyDir string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			if len(backgroundCancelCalls(file)) == 0 {
+			if len(timeoutBackgroundCalls(file)) == 0 {
 				continue
 			}
 			patched, err := patchOutboundSource(source)
@@ -344,20 +345,44 @@ func generateOverlay(projectDir, dependencyDir string) (string, error) {
 	return manifestPath, nil
 }
 
-func backgroundCancelCalls(file *ast.File) []*ast.CallExpr {
+// Only detach per-request contexts. In particular, MASQUE also creates a
+// long-lived client context, and DNS logs with unrelated background contexts.
+func timeoutBackgroundCalls(file *ast.File) []*ast.CallExpr {
 	var calls []*ast.CallExpr
-	ast.Inspect(file, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok || !selectorIs(call.Fun, "context", "WithCancel") || len(call.Args) != 1 {
-			return true
+	for branch := range ast.Preorder(file) {
+		stmt, ok := branch.(*ast.IfStmt)
+		if !ok || stmt.Init != nil {
+			continue
 		}
-		background, ok := call.Args[0].(*ast.CallExpr)
-		if ok && selectorIs(background.Fun, "context", "Background") && len(background.Args) == 0 {
-			calls = append(calls, call)
+		cond, ok := stmt.Cond.(*ast.CallExpr)
+		if !ok || !selectorIs(cond.Fun, "session", "TimeoutOnlyFromContext") || len(cond.Args) != 1 || !isCtx(cond.Args[0]) {
+			continue
 		}
-		return true
-	})
+		for _, body := range stmt.Body.List {
+			assign, ok := body.(*ast.AssignStmt)
+			if !ok || len(assign.Rhs) != 1 {
+				continue
+			}
+			call, ok := assign.Rhs[0].(*ast.CallExpr)
+			if !ok {
+				continue
+			}
+			if selectorIs(call.Fun, "context", "WithCancel") && len(call.Args) == 1 {
+				call, ok = call.Args[0].(*ast.CallExpr)
+			} else if assign.Tok != token.ASSIGN || len(assign.Lhs) != 1 || !isCtx(assign.Lhs[0]) {
+				continue
+			}
+			if ok && selectorIs(call.Fun, "context", "Background") && len(call.Args) == 0 {
+				calls = append(calls, call)
+			}
+		}
+	}
 	return calls
+}
+
+func isCtx(expr ast.Expr) bool {
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == "ctx"
 }
 
 func selectorIs(expr ast.Expr, name, method string) bool {

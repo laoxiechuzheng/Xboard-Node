@@ -38,10 +38,13 @@ func (c *srCountedTLSStream) Write(p []byte) (int, error) {
 }
 
 func TestXraySharedRealityVisionTLSLargeTransfer(t *testing.T) {
+	// Keep the full listener inventory checks on Linux. Other platforms
+	// can exercise the same Vision transfer and billing with a single site.
+	sites := srSites
 	if runtime.GOOS != "linux" {
-		t.Skip("run the real REALITY fixture on Linux")
+		sites = 1
 	}
-	f := srNewFixture(t)
+	f := srStartFixture(t, sites, srRegions)
 	index := 7
 	node := f.nodes[index]
 	upload := bytes.Repeat([]byte("request-payload-"), 128*1024)

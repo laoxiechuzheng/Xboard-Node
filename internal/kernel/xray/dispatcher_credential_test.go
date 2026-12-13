@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"strings"
@@ -96,12 +97,24 @@ func TestShadowsocks2022MemoryUserKeyMatchesConfig(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: account type %T", cipher, mu.Account)
 		}
-		if account.Key != configured {
-			t.Fatalf("%s: UserManager key %q, config key %q", cipher, account.Key, configured)
+		raw, err := base64.StdEncoding.DecodeString(configured)
+		if err != nil || len(account.Key) != ss2022Methods[cipher].size || !bytes.Equal(account.Key, raw) {
+			t.Fatalf("%s: memory key does not match decoded fixed-size config key (len=%d, err=%v)", cipher, len(account.Key), err)
 		}
-		raw, err := base64.StdEncoding.DecodeString(account.Key)
-		if err != nil || len(raw) != ss2022Methods[cipher].size {
-			t.Fatalf("%s: key %q decodes to %d bytes (%v), want %d", cipher, account.Key, len(raw), err, ss2022Methods[cipher].size)
+		if accountCredential(account) != configured {
+			t.Fatalf("%s: dispatcher credential differs from config", cipher)
+		}
+	}
+}
+
+func TestShadowsocksRejectsRemovedCiphers(t *testing.T) {
+	for _, cipher := range []string{"none", "plain", " NONE ", "Plain "} {
+		if _, err := parseCipherType(cipher); err == nil {
+			t.Fatalf("parseCipherType accepted %q", cipher)
+		}
+		node := &model.NodeSpec{Protocol: "shadowsocks", Cipher: cipher}
+		if user, err := toMemoryUser(node.Protocol, node, model.UserSpec{ID: 7, UUID: removalUUID1}); user != nil || err == nil || !strings.Contains(err.Error(), "unsupported") {
+			t.Fatalf("toMemoryUser(%q) should reject unsupported cipher, got %v", cipher, err)
 		}
 	}
 }

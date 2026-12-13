@@ -239,7 +239,7 @@ does not remove the existing acknowledgement/retry ambiguity.
 
 ## Building from Source
 
-Use `make build-linux` or the repository Dockerfile. Shared REALITY requires the
+Use Go 1.27 with `make build-linux` or the repository Dockerfile. Shared REALITY requires the
 native-task observer used to settle asynchronous copy counters before destroying
 an old stats manager. A binary built with bare `go build` rejects shared-mode
 startup with an explicit error instead of silently losing final traffic.
@@ -256,12 +256,14 @@ For manual test or build invocations:
 ```bash
 go run ./tools/xray-task-overlay
 go test -mod=readonly -modfile=.xray-task-overlay/build.mod \
-  -overlay=.xray-task-overlay/overlay.json -count=1 -p 2 ./...
+  -overlay=.xray-task-overlay/overlay.json -count=1 -tags "with_quic http2legacy" -p 2 ./...
 ```
 
 `make test` runs race checks. The pinned upstream VLESS Vision handlers use unsafe
 pointer conversions incompatible with default checkptr instrumentation. That
-recipe disables checkptr only for `github.com/xtls/xray-core/proxy/vless/...`;
+recipe disables checkptr only for `github.com/xtls/xray-core/proxy/vless/...` and
+`github.com/xtls/xray-core/common/utils/...`. The HTTP/2 legacy build tag keeps
+the pinned sing-box transport compatible with Go 1.27. Both
 race detection and this project's pointer checks remain enabled.
 
 ## Verification and Deployment Scope
@@ -271,6 +273,12 @@ results. The tests use 24 simulated nodes across three instances, eight regions
 each, real REALITY handshakes, independent outbounds, alias and direct ports,
 Vision TLS transfers, native Flux audit events and real client source IPs.
 Reports go through the actual Tracker and panel.Client to isolated mock receivers.
+
+Set `XBOARD_SHARED_REALITY_TEST_PORT=443` when this loopback port is available
+to exercise the deployment port with the Chrome 120 and Safari 16 fingerprints.
+By default the fixture reserves an ephemeral port. On Linux amd64, run
+`XBOARD_SHARED_REALITY_TEST_BINARY="$PWD/xboard-node-linux-amd64" make build-linux test`
+to include the binary smoke test, as in CI.
 
 The Linux binary smoke test exercises inherited multi-instance configuration,
 both entry paths, separate regional routes, Vision, SIGTERM, final panel reports

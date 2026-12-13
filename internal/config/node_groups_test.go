@@ -1,9 +1,6 @@
 package config
 
-import (
-	"path/filepath"
-	"testing"
-)
+import "testing"
 
 func TestLoadNodeGroups(t *testing.T) {
 	loaders := []struct {
@@ -62,7 +59,7 @@ nodes_direct: [800]
 					t.Fatalf("node[%d] ID = %d, want %d", i, got.Panel.NodeID, want.id)
 				}
 				requireSharedRealitySettings(t, got.Kernel, sharedRealityTestSettings{want.enabled, "127.0.0.1", 8443})
-				if got.Kernel.ConfigDir != filepath.Join("/data/panel", want.dir) {
+				if got.Kernel.ConfigDir != "/data/panel/"+want.dir {
 					t.Fatalf("node[%d] config_dir = %q, want a unique per-node directory", i, got.Kernel.ConfigDir)
 				}
 				if got.Kernel.GeoDataDir != "/data/panel" || got.Panel.Token != "test-token" {

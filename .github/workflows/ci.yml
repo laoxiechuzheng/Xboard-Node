@@ -24,8 +24,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run tests
-        run: make test
+      - name: Run tests including Linux binary smoke
+        env:
+          XBOARD_SHARED_REALITY_TEST_BINARY: ${{ github.workspace }}/xboard-node-linux-amd64
+        run: make build-linux test
 
   build:
     name: Build

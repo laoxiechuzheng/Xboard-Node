@@ -65,9 +65,11 @@ import (
 )
 
 func Process(ctx context.Context) {
-	newCtx, newCancel := context.WithCancel(context.Background())
-	defer newCancel()
-	_ = newCtx
+	if session.TimeoutOnlyFromContext(ctx) {
+		newCtx, newCancel := context.WithCancel(context.Background())
+		defer newCancel()
+		_ = newCtx
+	}
 	// context.WithCancel(context.Background()) must not be patched in a comment.
 	_ = "context.WithCancel(context.Background())"
 }
@@ -152,7 +154,7 @@ func TestPatchTaskSourceGeneratedContextAndObserverBehavior(t *testing.T) {
 		t.Fatalf("patchTaskSource: %v", err)
 	}
 	dir := t.TempDir()
-	writeFixture(t, filepath.Join(dir, "go.mod"), []byte("module overlayfixture\n\ngo 1.26\n"))
+	writeFixture(t, filepath.Join(dir, "go.mod"), []byte("module overlayfixture\n\ngo 1.27\n"))
 	writeFixture(t, filepath.Join(dir, "task.go"), patched)
 	writeFixture(t, filepath.Join(dir, "task_test.go"), []byte(generatedTaskBehaviorTests))
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -269,7 +271,7 @@ func TestPatchOutboundSourceRetainsObserverAndAddsImport(t *testing.T) {
 	tests := map[string]string{
 		"add_import":      syntheticOutboundSource,
 		"existing_import": strings.Replace(syntheticOutboundSource, "\t\"context\"\n", "\t\"context\"\n\t\"github.com/xtls/xray-core/common/task\"\n", 1),
-		"discard_cancel":  strings.Replace(syntheticOutboundSource, "newCtx, newCancel := context.WithCancel(context.Background())\n\tdefer newCancel()\n\t_ = newCtx", "ctx, _ = context.WithCancel(context.Background())\n\t_ = ctx", 1),
+		"discard_cancel":  strings.Replace(syntheticOutboundSource, "newCtx, newCancel := context.WithCancel(context.Background())\n\t\tdefer newCancel()\n\t\t_ = newCtx", "ctx, _ = context.WithCancel(context.Background())\n\t_ = ctx", 1),
 	}
 	for name, source := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -318,6 +320,8 @@ func TestPatchOutboundSourceRetainsObserverAndAddsImport(t *testing.T) {
 
 func TestPatchOutboundSourceRejectsDriftAndAmbiguousImports(t *testing.T) {
 	tests := map[string]string{
+		"wrong_context":          strings.Replace(syntheticOutboundSource, "TimeoutOnlyFromContext(ctx)", "TimeoutOnlyFromContext(other)", 1),
+		"wrong_guard":            strings.Replace(syntheticOutboundSource, "session.TimeoutOnlyFromContext(ctx)", "enabled", 1),
 		"no_actual_call":         strings.Replace(syntheticOutboundSource, "context.WithCancel(context.Background())", "context.WithCancel(ctx)", 1),
 		"multiple_import_blocks": strings.Replace(syntheticOutboundSource, ")\n\nfunc Process", ")\nimport (\n\t\"errors\"\n)\n\nfunc Process", 1),
 	}
@@ -332,7 +336,7 @@ func TestPatchOutboundSourceRejectsDriftAndAmbiguousImports(t *testing.T) {
 
 func TestReplacementDirUsesPinnedReplacement(t *testing.T) {
 	dir := t.TempDir()
-	source := moduleFixture(t, dir, "v1.260327.0-laoxie.1")
+	source := moduleFixture(t, dir, "v1.261109.0-laoxie.1")
 	got, err := replacementDir(source)
 	if err != nil {
 		t.Fatalf("replacementDir: %v", err)
@@ -345,9 +349,9 @@ func TestReplacementDirUsesPinnedReplacement(t *testing.T) {
 func TestReplacementDirRejectsUnlockedDependency(t *testing.T) {
 	dir := t.TempDir()
 	tests := map[string][]byte{
-		"wrong_version":      moduleFixture(t, dir, "v1.260327.0-laoxie.2"),
-		"relative_directory": moduleFixture(t, "relative/module", "v1.260327.0-laoxie.1"),
-		"no_replacement":     []byte(`{"Path":"github.com/xtls/xray-core","Version":"v1.260327.0"}`),
+		"wrong_version":      moduleFixture(t, dir, "v1.261109.0-laoxie.2"),
+		"relative_directory": moduleFixture(t, "relative/module", "v1.261109.0-laoxie.1"),
+		"no_replacement":     []byte(`{"Path":"github.com/xtls/xray-core","Version":"v1.261109.0"}`),
 		"invalid_json":       []byte("{"),
 	}
 	for name, source := range tests {
@@ -381,8 +385,8 @@ func TestGenerateOverlayKeepsDependencyUntouchedAndSkipsTun(t *testing.T) {
 	if err := json.Unmarshal(manifest, &overlay); err != nil {
 		t.Fatal(err)
 	}
-	if len(overlay.Replace) != 12 {
-		t.Fatalf("overlay mappings = %d, want task plus 11 outbound files", len(overlay.Replace))
+	if len(overlay.Replace) != 13 {
+		t.Fatalf("overlay mappings = %d, want task plus 12 outbound files", len(overlay.Replace))
 	}
 	for source, original := range originals {
 		current, err := os.ReadFile(source)
@@ -408,6 +412,14 @@ func TestGenerateOverlayKeepsDependencyUntouchedAndSkipsTun(t *testing.T) {
 			t.Fatalf("mapping lacks a patched generated source: %q, err=%v", mapped, err)
 		}
 		parseSource(t, generated)
+		switch filepath.Base(source) {
+		case "dns.go", "client.go":
+			want := bytes.Replace(original, []byte("\n\t\tctx = context.Background()"), []byte("\n\t\tctx = task.DetachContext(ctx)"), 1)
+			want = bytes.Replace(want, []byte("newCancel = context.WithCancel(context.Background())"), []byte("newCancel = context.WithCancel(task.DetachContext(ctx))"), 1)
+			if !bytes.Equal(generated, want) {
+				t.Fatalf("unexpected changes outside timeout context in %s:\n%s", source, generated)
+			}
+		}
 	}
 	taskSource := filepath.Join(dependency, "common", "task", "task.go")
 	if overlay.Replace[taskSource] != filepath.Join(project, ".xray-task-overlay", "task.go") {
@@ -437,7 +449,7 @@ func TestGenerateOverlayRejectsDriftBeforePublishingManifest(t *testing.T) {
 
 func TestPrepareBuildModuleStagesLockedSourceWithoutChangingProject(t *testing.T) {
 	project, dependency := t.TempDir(), t.TempDir()
-	module := []byte("module fixture\n\ngo 1.26\n\nrequire github.com/xtls/xray-core v1.260327.0\n\nreplace github.com/xtls/xray-core => github.com/laoxiechuzheng/Xray-core v1.260327.0-laoxie.1\n")
+	module := []byte("module fixture\n\ngo 1.27\n\nrequire github.com/xtls/xray-core v1.261109.0\n\nreplace github.com/xtls/xray-core => github.com/laoxiechuzheng/Xray-core v1.261109.0-laoxie.1\n")
 	sum := []byte("github.com/example/module v1.0.0 h1:fixture\n")
 	writeFixture(t, filepath.Join(project, "go.mod"), module)
 	writeFixture(t, filepath.Join(project, "go.sum"), sum)
@@ -495,7 +507,34 @@ func TestPrepareBuildModuleStagesLockedSourceWithoutChangingProject(t *testing.T
 func dependencyFixture(t *testing.T, dir string) map[string][]byte {
 	t.Helper()
 	files := map[string][]byte{
-		"common/task/task.go":  []byte(syntheticTaskSource),
+		"common/task/task.go": []byte(syntheticTaskSource),
+		"proxy/dns/dns.go": []byte(`package dns
+import (
+	"context"
+	"github.com/xtls/xray-core/common/task"
+)
+func Process(ctx context.Context) {
+	errors.LogInfo(context.Background(), "dns")
+	if session.TimeoutOnlyFromContext(ctx) {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+}
+`),
+		"proxy/masque/client.go": []byte(`package masque
+import (
+	"context"
+	"github.com/xtls/xray-core/common/task"
+)
+func NewClient(ctx context.Context) {
+	c.ctx, c.cancel = context.WithCancel(context.Background())
+}
+func Process(ctx context.Context) {
+	if session.TimeoutOnlyFromContext(ctx) {
+		newCtx, newCancel = context.WithCancel(context.Background())
+	}
+}
+`),
 		"proxy/tun/inbound.go": []byte(syntheticOutboundSource),
 	}
 	for _, path := range []string{
@@ -503,7 +542,7 @@ func dependencyFixture(t *testing.T, dir string) map[string][]byte {
 		"proxy/vmess/outbound/outbound.go", "proxy/trojan/outbound.go",
 		"proxy/shadowsocks/outbound.go", "proxy/http/outbound.go",
 		"proxy/socks/outbound.go", "proxy/hysteria/outbound.go",
-		"proxy/wireguard/outbound.go", "proxy/dns/outbound.go",
+		"proxy/wireguard/outbound.go",
 		"proxy/shadowsocks_2022/outbound.go",
 	} {
 		files[path] = []byte(syntheticOutboundSource)
@@ -520,7 +559,7 @@ func dependencyFixture(t *testing.T, dir string) map[string][]byte {
 func moduleFixture(t *testing.T, dir, version string) []byte {
 	t.Helper()
 	info := map[string]any{
-		"Path": "github.com/xtls/xray-core", "Version": "v1.260327.0", "Dir": "must-not-use-original-dir",
+		"Path": "github.com/xtls/xray-core", "Version": "v1.261109.0", "Dir": "must-not-use-original-dir",
 		"Replace": map[string]string{
 			"Path": "github.com/laoxiechuzheng/Xray-core", "Version": version, "Dir": dir,
 		},

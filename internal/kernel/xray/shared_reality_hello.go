@@ -46,19 +46,15 @@ func selectSharedRealityTarget(conn net.Conn, targets map[[8]byte]*sharedReality
 	clear(aad[39:71])
 	tried := make(map[[32]byte]bool)
 	for _, target := range targets {
-		if !target.config.ServerNames[hello.serverName] {
+		if target.config.PrivateKey == nil || !target.config.ServerNames[hello.serverName] {
 			continue
 		}
-		keyID := sha256.Sum256(target.config.PrivateKey)
+		keyID := sha256.Sum256(target.config.PrivateKey.Bytes())
 		if tried[keyID] {
 			continue
 		}
 		tried[keyID] = true
-		key, err := ecdh.X25519().NewPrivateKey(target.config.PrivateKey)
-		if err != nil {
-			continue
-		}
-		authKey, err := key.ECDH(peer)
+		authKey, err := target.config.PrivateKey.ECDH(peer)
 		if err != nil {
 			continue
 		}
@@ -80,7 +76,7 @@ func selectSharedRealityTarget(conn net.Conn, targets map[[8]byte]*sharedReality
 		var id [8]byte
 		copy(id[:], plain[8:])
 		selected := targets[id]
-		if selected != nil && selected.config.ServerNames[hello.serverName] && bytes.Equal(selected.config.PrivateKey, target.config.PrivateKey) {
+		if selected != nil && selected.config.ServerNames[hello.serverName] && selected.config.PrivateKey != nil && selected.config.PrivateKey.Equal(target.config.PrivateKey) {
 			return &sharedReplayConn{Conn: conn, prefix: bytes.NewReader(replay)}, selected, nil
 		}
 	}
@@ -175,11 +171,16 @@ func parseSharedClientHello(raw []byte) (*sharedClientHello, error) {
 				if !shares.ReadUint16(&group) || !shares.ReadUint16LengthPrefixed(&share) || len(share) == 0 {
 					return nil, invalid
 				}
-				if group == 29 && len(share) == 32 {
-					if x25519 == nil {
-						x25519 = share
+				switch group {
+				case 29:
+					if x25519 != nil || len(share) != 32 {
+						return nil, invalid
 					}
-				} else if group == 0x11ec && len(share) == sharedMLKEMKeySize+32 && hybrid == nil {
+					x25519 = share
+				case 0x11ec:
+					if hybrid != nil || len(share) != sharedMLKEMKeySize+32 {
+						return nil, invalid
+					}
 					hybrid = share[sharedMLKEMKeySize:]
 				}
 			}

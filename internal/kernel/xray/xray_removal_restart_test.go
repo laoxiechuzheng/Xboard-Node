@@ -54,16 +54,21 @@ func newRemovalTestXray(t *testing.T) *Xray {
 	t.Helper()
 	x := New(config.KernelConfig{
 		Type: "xray", LogLevel: "none",
-		// Only the test permits loopback echo destinations.
-		CustomRoute: []map[string]any{{"type": "field", "ip": []string{"127.0.0.1/32"}, "outboundTag": "direct"}},
+		// Xray checks private destinations again after routing. Allow only
+		// the local echo server in this fixture, leaving direct unchanged.
+		CustomRoute: []M{{"type": "field", "ip": []string{"127.0.0.1/32"}, "outboundTag": "echo"}},
+		CustomOutbound: []M{{
+			"tag": "echo", "protocol": "freedom",
+			"settings": M{"finalRules": []M{{"action": "allow", "ip": []string{"127.0.0.1/32"}}}},
+		}},
 	})
 	t.Cleanup(func() { stopAndRecycle(t, x) })
 	return x
 }
 
 // stopAndRecycle stops x without leaving an instance draining into later
-// tests: a link the inbound never sees end (SS2022's bridge until its idle
-// timeout) would keep the stopped instance and its listener alive, and the
+// tests: a link the inbound never sees end before its idle timeout
+// would keep the stopped instance and its listener alive, and the
 // shared REALITY tests count every listener of the process. Revoking all
 // users first ends every link, so the stopped instances close at once.
 func stopAndRecycle(t *testing.T, x *Xray) {

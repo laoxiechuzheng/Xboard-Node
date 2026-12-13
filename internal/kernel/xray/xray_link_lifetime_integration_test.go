@@ -302,9 +302,8 @@ func ss2022Dial(t *testing.T, node *model.NodeSpec, u model.UserSpec, target *st
 	return method.DialEarlyConn(raw, singM.ParseSocksaddrHostPort("127.0.0.1", uint16(target.Port)))
 }
 
-// SS2022's sing bridge never closes the link's Writer: finished connections
-// are released when their connection context ends instead of staying
-// indexed, counted and reported alive forever.
+// SS2022 now uses Xray's native TransportTCP. Finished connections must
+// still leave the dispatcher index, connection count and alive IP set.
 func TestXraySS2022FinishedConnectionsLeaveIndex(t *testing.T) {
 	target := startOneShotEcho(t)
 	x := newRemovalTestXray(t)

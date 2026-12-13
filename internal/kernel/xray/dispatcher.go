@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"reflect"
 	"sort"
@@ -262,7 +263,7 @@ func accountCredential(account protocol.Account) string {
 	case *shadowsocks.MemoryAccount:
 		return a.Password
 	case *ss2022.MemoryAccount:
-		return a.Key
+		return base64.StdEncoding.EncodeToString(a.Key)
 	case *hysteriaaccount.MemoryAccount:
 		return a.Auth
 	}

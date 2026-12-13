@@ -14,28 +14,27 @@ prepare-xray-task-overlay:
 
 # Build for current platform
 build: prepare-xray-task-overlay
-	go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_clash_api" -o xboard-node ./cmd/xboard-node
-	go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -o xbctl ./cmd/xbctl
+	go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_clash_api http2legacy" -o xboard-node ./cmd/xboard-node
+	go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -tags http2legacy -o xbctl ./cmd/xbctl
 
 # Build for Linux amd64
 build-linux: prepare-xray-task-overlay
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_acme with_clash_api" -o xboard-node-linux-amd64 ./cmd/xboard-node
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -o xbctl-linux-amd64 ./cmd/xbctl
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_acme with_clash_api http2legacy" -o xboard-node-linux-amd64 ./cmd/xboard-node
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -tags http2legacy -o xbctl-linux-amd64 ./cmd/xbctl
 
 # Build for Linux arm64
 build-linux-arm64: prepare-xray-task-overlay
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_acme with_clash_api" -o xboard-node-linux-arm64 ./cmd/xboard-node
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -o xbctl-linux-arm64 ./cmd/xbctl
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_acme with_clash_api http2legacy" -o xboard-node-linux-arm64 ./cmd/xboard-node
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(XRAY_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -tags http2legacy -o xbctl-linux-arm64 ./cmd/xbctl
 
 # Build all platforms
 build-all: build-linux build-linux-arm64
 
 # Run tests
 test: prepare-xray-task-overlay
-	go test $(XRAY_BUILD_FLAGS) -v -race -count=1 ./tools/xray-task-overlay ./cmd/xbctl
-	go test $(XRAY_BUILD_FLAGS) -v -race -count=1 '-gcflags=github.com/xtls/xray-core/proxy/vless/...=-d=checkptr=0' $$(go list $(XRAY_BUILD_FLAGS) ./internal/... | grep -v '/internal/kernel/singbox$$')
-	# The sing-box package also runs its Hysteria2 QUIC tests, which need with_quic.
-	go test $(XRAY_BUILD_FLAGS) -v -race -count=1 -tags with_quic ./internal/kernel/singbox
+	go test $(XRAY_BUILD_FLAGS) -v -race -count=1 -tags "with_quic http2legacy" \
+		'-gcflags=github.com/xtls/xray-core/proxy/vless/...=-d=checkptr=0' \
+		'-gcflags=github.com/xtls/xray-core/common/utils/...=-d=checkptr=0' ./...
 
 # Clean build artifacts
 clean:

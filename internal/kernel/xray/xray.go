@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -759,10 +761,20 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 		if key, ok := ss2022UserKey(nc.Cipher, u.UUID); ok {
 			// 2022-blake3 multi-user mode: the same key buildShadowsocks
 			// configures, or the inbound cannot decode it.
-			mu.Account = &ss2022.MemoryAccount{Key: key}
+			raw, err := base64.StdEncoding.DecodeString(key)
+			if err != nil {
+				return nil, fmt.Errorf("decode SS2022 user key: %w", err)
+			}
+			if len(raw) != ss2022Methods[nc.Cipher].size {
+				return nil, fmt.Errorf("invalid SS2022 key length for %s", nc.Cipher)
+			}
+			mu.Account = &ss2022.MemoryAccount{Key: raw}
 		} else {
 			// Traditional SS — build via getCipher path
-			ct := parseCipherType(nc.Cipher)
+			ct, err := parseCipherType(nc.Cipher)
+			if err != nil {
+				return nil, err
+			}
 			cipherObj, err := (&shadowsocks.Account{CipherType: ct, Password: u.UUID}).AsAccount()
 			if err != nil {
 				return nil, fmt.Errorf("build ss account: %w", err)
@@ -778,20 +790,20 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 }
 
 // parseCipherType maps a cipher name string to the xray CipherType enum.
-func parseCipherType(cipher string) shadowsocks.CipherType {
-	switch cipher {
+func parseCipherType(cipher string) (shadowsocks.CipherType, error) {
+	switch strings.ToLower(strings.TrimSpace(cipher)) {
 	case "aes-128-gcm":
-		return shadowsocks.CipherType_AES_128_GCM
+		return shadowsocks.CipherType_AES_128_GCM, nil
 	case "aes-256-gcm":
-		return shadowsocks.CipherType_AES_256_GCM
+		return shadowsocks.CipherType_AES_256_GCM, nil
 	case "chacha20-ietf-poly1305", "chacha20-poly1305":
-		return shadowsocks.CipherType_CHACHA20_POLY1305
+		return shadowsocks.CipherType_CHACHA20_POLY1305, nil
 	case "xchacha20-ietf-poly1305", "xchacha20-poly1305":
-		return shadowsocks.CipherType_XCHACHA20_POLY1305
+		return shadowsocks.CipherType_XCHACHA20_POLY1305, nil
 	case "none", "plain":
-		return shadowsocks.CipherType_NONE
+		return shadowsocks.CipherType_UNKNOWN, fmt.Errorf("unsupported shadowsocks cipher %q", cipher)
 	default:
-		return shadowsocks.CipherType_AES_256_GCM
+		return shadowsocks.CipherType_AES_256_GCM, nil
 	}
 }
 

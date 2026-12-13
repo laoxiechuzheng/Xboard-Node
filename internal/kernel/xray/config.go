@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 
@@ -137,19 +138,28 @@ func buildXrayPolicy(kcfg config.KernelConfig) M {
 	}
 }
 
-// outboundConfigToXray converts a structured OutboundConfig (from the panel)
-// into an Xray outbound object. Xray uses a nested layout where protocol-
-// specific fields go inside a "settings" key, and chain proxying uses "proxySettings".
+// The panel carries transport options inside settings. Xray expects them
+// alongside protocol settings and chains outbounds via sockopt.dialerProxy.
 func outboundConfigToXray(oc model.OutboundConfig) M {
-	m := M{
-		"protocol": oc.Protocol,
-		"tag":      oc.Tag,
-	}
-	if len(oc.Settings) > 0 {
-		m["settings"] = oc.Settings
+	m := M{"protocol": oc.Protocol, "tag": oc.Tag}
+	settings := maps.Clone(oc.Settings)
+	stream, _ := settings["streamSettings"].(M)
+	delete(settings, "streamSettings")
+	if len(settings) > 0 {
+		m["settings"] = settings
 	}
 	if oc.ProxyTag != "" {
-		m["proxySettings"] = M{"tag": oc.ProxyTag}
+		merged := M{}
+		maps.Copy(merged, stream)
+		sockopt, _ := stream["sockopt"].(M)
+		options := M{}
+		maps.Copy(options, sockopt)
+		options["dialerProxy"] = oc.ProxyTag
+		merged["sockopt"] = options
+		stream = merged
+	}
+	if stream != nil {
+		m["streamSettings"] = stream
 	}
 	return m
 }
@@ -547,7 +557,7 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 			"email": userEmail(u.ID),
 		})
 	}
-	base["settings"] = M{"clients": clients}
+	base["settings"] = M{"version": nc.Version, "clients": clients}
 
 	ss := M{
 		"network": "hysteria",
@@ -565,7 +575,7 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 		if nc.DownMbps > 0 {
 			quicParams["brutalDown"] = fmt.Sprintf("%d mbps", nc.DownMbps)
 		}
-		ss["finalMask"] = M{
+		ss["finalmask"] = M{
 			"quicParams": quicParams,
 		}
 	}

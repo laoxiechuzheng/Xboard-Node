@@ -55,11 +55,32 @@ const (
 	srMaxResponseBytes   = 1 << 20
 )
 
+// Set XBOARD_SHARED_REALITY_TEST_PORT=443 to exercise the deployment port.
+// A free alias port also permits unprivileged local test runs.
+func TestXraySharedRealityLegacyFingerprints(t *testing.T) {
+	f := srStartFixture(t, 1, 1)
+	user := f.nodes[0].primary
+	for _, fingerprint := range []string{"hellochrome_120", "hellosafari_16_0"} {
+		for _, entry := range []string{"shared", "original"} {
+			t.Run(fingerprint+"/"+entry, func(t *testing.T) {
+				options := f.options(0, user)
+				if entry == "original" {
+					options = f.directOptions(0, user)
+				}
+				options.fingerprint = fingerprint
+				t.Logf("REALITY %s on %s:%d", fingerprint, options.address, options.port)
+				f.successWithOptions(t, 0, user, 0, options)
+				f.assertBilling(t)
+			})
+		}
+	}
+}
+
 // One serial fixture preserves 24 original TCP ports and adds one alias
 // entry. All traffic and the TLS 1.3/h2 cover targets are loopback.
 func TestXraySharedRealityIntegration(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("listener ownership requires Linux /proc; run in the isolated Go 1.26 container")
+		t.Skip("listener ownership requires Linux /proc; run in the isolated Go 1.27 container")
 	}
 	// Include the three external panel stand-ins in the listener baseline.
 	reportSites := srNewReportSites(t)
@@ -886,14 +907,21 @@ type srFixture struct {
 
 func srNewFixture(t *testing.T) *srFixture {
 	t.Helper()
+	return srStartFixture(t, srSites, srRegions)
+}
+
+// The small fingerprint fixture needs real Xray connections but no Linux
+// /proc inventory. The full fixture still checks ownership after every start.
+func srStartFixture(t *testing.T, sites, regions int) *srFixture {
+	t.Helper()
 	f := &srFixture{}
 	serverNames := []string{"cover.test", "cover.site2.test", "cover.site3.test"}
-	covers := make([]string, srSites)
-	for site, serverName := range serverNames {
+	covers := make([]string, sites)
+	for site, serverName := range serverNames[:sites] {
 		covers[site] = srCoverTarget(t, serverName)
 	}
 	f.covers = covers
-	for region := 0; region < srRegions; region++ {
+	for region := 0; region < regions; region++ {
 		f.regions = append(f.regions, srNewRegion(t, region))
 	}
 	f.listenIP = os.Getenv("XBOARD_SHARED_REALITY_TEST_LISTEN_IP")
@@ -925,12 +953,15 @@ func srNewFixture(t *testing.T) *srFixture {
 	if err := listener.Close(); err != nil {
 		t.Fatalf("release shared port reservation: %v", err)
 	}
-	f.baseline, err = srOwnedListeners()
-	if err != nil {
-		t.Fatalf("read fixture listener baseline: %v", err)
-	}
-	if len(f.baseline) < srRegions+srSites {
-		t.Fatalf("listener inventory missed fixture sockets: got %d, want at least %d", len(f.baseline), srRegions+srSites)
+	checkListeners := sites == srSites && regions == srRegions
+	if checkListeners {
+		f.baseline, err = srOwnedListeners()
+		if err != nil {
+			t.Fatalf("read fixture listener baseline: %v", err)
+		}
+		if len(f.baseline) < srRegions+srSites {
+			t.Fatalf("listener inventory missed fixture sockets: got %d, want at least %d", len(f.baseline), srRegions+srSites)
+		}
 	}
 	kcfg := config.KernelConfig{
 		Type:       "xray",
@@ -945,9 +976,9 @@ func srNewFixture(t *testing.T) *srFixture {
 	}
 	f.config = kcfg
 	t.Cleanup(f.stopNodes)
-	for site := 0; site < srSites; site++ {
+	for site := 0; site < sites; site++ {
 		user := model.UserSpec{ID: 1, UUID: srUUID(t)}
-		for region := 0; region < srRegions; region++ {
+		for region := 0; region < regions; region++ {
 			privateKey, publicKey := srRealityKeys(t)
 			originalPort := srFreePort(t, f.port)
 			network, flow := "tcp", ""
@@ -991,7 +1022,10 @@ func srNewFixture(t *testing.T) *srFixture {
 				CustomOutbounds: []model.OutboundConfig{{
 					Tag:      "local-region",
 					Protocol: "freedom",
-					Settings: map[string]any{"redirect": f.regions[region].address},
+					Settings: map[string]any{
+						"redirect":   f.regions[region].address,
+						"finalRules": []map[string]any{{"action": "allow"}},
+					},
 				}},
 				// Explicitly outrank the generated private-IP block rule.
 				CustomRoutes: []map[string]any{{
@@ -1008,11 +1042,13 @@ func srNewFixture(t *testing.T) *srFixture {
 			if !node.kernel.IsRunning() {
 				t.Fatalf("%s did not enter the running state", node.name)
 			}
-			f.assertSharedListener(t)
+			if checkListeners {
+				f.assertSharedListener(t)
+			}
 		}
 	}
 	f.assertBilling(t)
-	t.Logf("24 original ports + alias %d, 24 different REALITY keys, 3 local TLS 1.3/h2 covers/SNIs, 8 HTTP regions, 6 Vision nodes", f.port)
+	t.Logf("%d original ports + alias %d, %d local TLS 1.3/h2 covers/SNIs, %d HTTP regions", len(f.nodes), f.port, sites, regions)
 	return f
 }
 
@@ -1444,14 +1480,15 @@ func (f *srFixture) request() srRequest {
 }
 
 type srClientOptions struct {
-	port       int
-	address    string
-	uuid       string
-	shortID    string
-	publicKey  string
-	serverName string
-	flow       string
-	targetPort int
+	fingerprint string
+	port        int
+	address     string
+	uuid        string
+	shortID     string
+	publicKey   string
+	serverName  string
+	flow        string
+	targetPort  int
 }
 
 func (f *srFixture) options(index int, user model.UserSpec) srClientOptions {
@@ -1491,6 +1528,9 @@ func (s *srSession) close() {
 
 func (f *srFixture) openSession(t *testing.T, options srClientOptions, timeout time.Duration) *srSession {
 	t.Helper()
+	if options.fingerprint == "" {
+		options.fingerprint = "chrome"
+	}
 	clientConfig := map[string]any{
 		"log": map[string]any{"loglevel": "none", "error": "none", "access": "none"},
 		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{
@@ -1505,7 +1545,7 @@ func (f *srFixture) openSession(t *testing.T, options srClientOptions, timeout t
 			"streamSettings": map[string]any{
 				"network": "tcp", "security": "reality",
 				"realitySettings": map[string]any{
-					"fingerprint": "chrome", "serverName": options.serverName,
+					"fingerprint": options.fingerprint, "serverName": options.serverName,
 					"publicKey": options.publicKey, "shortId": options.shortID,
 				},
 			},

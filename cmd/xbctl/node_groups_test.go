@@ -132,11 +132,11 @@ func TestWriteRootConfigPreservesNodeGroups(t *testing.T) {
 		dir     string
 	}{
 		{
-			{101, true, "127.0.0.2", 8443, "site-a", filepath.Join("/data/site-a", "node-101")},
+			{101, true, "127.0.0.2", 8443, "site-a", "/data/site-a/node-101"},
 			{102, true, "127.0.0.2", 8443, "site-a", "/data/site-a/special-102"},
-			{103, false, "127.0.0.2", 8443, "site-a", filepath.Join("/data/site-a", "node-103")},
+			{103, false, "127.0.0.2", 8443, "site-a", "/data/site-a/node-103"},
 		},
-		{{101, false, "127.0.0.1", 7443, "site-b", filepath.Join("/data/site-b", "node-101")}},
+		{{101, false, "127.0.0.1", 7443, "site-b", "/data/site-b/node-101"}},
 	}
 	for i, instance := range instances {
 		if instance.Nodes != nil {

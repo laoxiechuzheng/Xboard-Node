@@ -65,10 +65,19 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Verify node and AnyTLS core before publishing
+      - name: Verify node, Xray/REALITY, and AnyTLS cores before publishing
+        env:
+          XBOARD_SHARED_REALITY_TEST_BINARY: ${{ github.workspace }}/xboard-node-linux-amd64
         run: |
-          GOFLAGS="-tags=with_quic" make test
-          go test -race -count=1 -tags with_quic github.com/sagernet/sing-box/protocol/anytls
+          make build-linux test
+          rm -f xboard-node-linux-amd64 xbctl-linux-amd64
+          go test -mod=readonly -race -count=1 -tags "with_quic http2legacy" \
+            github.com/sagernet/sing-box/protocol/anytls \
+            github.com/xtls/reality \
+            github.com/xtls/xray-core/features/bandwidth \
+            github.com/xtls/xray-core/app/dispatcher \
+            github.com/xtls/xray-core/common/buf \
+            github.com/xtls/xray-core/common/mux
 
       - name: Build and push
         id: build-and-push

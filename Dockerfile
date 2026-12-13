@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 RUN apk add --no-cache git
 
@@ -15,7 +15,7 @@ RUN go run ./tools/xray-task-overlay
 RUN CGO_ENABLED=0 go build -mod=readonly -modfile=/build/.xray-task-overlay/build.mod -overlay=/build/.xray-task-overlay/overlay.json -ldflags "-s -w \
     -X main.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev) \
     -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    -tags "with_quic with_utls with_wireguard with_clash_api" \
+    -tags "with_quic with_utls with_wireguard with_clash_api http2legacy" \
     -o xboard-node ./cmd/xboard-node
 
 # Runtime stage — sing-box & xray-core are embedded as Go libraries

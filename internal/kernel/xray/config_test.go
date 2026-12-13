@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -12,6 +13,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/xtls/xray-core/infra/conf/serial"
 )
 
 var testKernelCfg = config.KernelConfig{
@@ -634,6 +636,89 @@ func TestExtractECHServerKeys(t *testing.T) {
 			got := extractECHServerKeys(tt.tls)
 			if got != tt.expect {
 				t.Errorf("got %q, want %q", got, tt.expect)
+			}
+		})
+	}
+}
+
+func requireXrayJSON(t *testing.T, cfg M) {
+	t.Helper()
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serial.LoadJSONConfig(bytes.NewReader(data)); err != nil {
+		t.Fatalf("load Xray JSON config: %v", err)
+	}
+}
+
+func TestXrayDialerProxy(t *testing.T) {
+	for name, stream := range map[string]M{
+		"missing": nil,
+		"stream":  {"network": "tcp"},
+		"sockopt": {"network": "tcp", "sockopt": M{"tcpKeepAliveIdle": 30, "dialerProxy": "old"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			settings := M{"servers": []M{{"address": "127.0.0.1", "port": 1080}}}
+			if stream != nil {
+				settings["streamSettings"] = stream
+			}
+			before, _ := json.Marshal(settings)
+			out := outboundConfigToXray(model.OutboundConfig{
+				Protocol: "socks", Tag: "chained", Settings: settings, ProxyTag: "next",
+			})
+			after, _ := json.Marshal(settings)
+			if !bytes.Equal(before, after) {
+				t.Fatal("conversion mutated the panel settings")
+			}
+			if _, ok := out["proxySettings"]; ok {
+				t.Fatal("obsolete proxySettings present")
+			}
+			if protocol := out["settings"].(M); protocol["streamSettings"] != nil || protocol["servers"] == nil {
+				t.Fatal("invalid protocol settings")
+			}
+			got := out["streamSettings"].(M)
+			options := got["sockopt"].(M)
+			if options["dialerProxy"] != "next" || got["network"] != stream["network"] || (stream["sockopt"] != nil && options["tcpKeepAliveIdle"] != 30) {
+				t.Fatalf("bad merged stream settings: %v", got)
+			}
+			requireXrayJSON(t, M{"outbounds": []M{out, {"tag": "next", "protocol": "freedom"}}})
+		})
+	}
+}
+
+func TestXrayHysteria2LoadJSON(t *testing.T) {
+	node := &model.NodeSpec{Version: 2, UpMbps: 50, DownMbps: 100}
+	in := buildHysteria(M{"protocol": "hysteria", "port": 8443}, node, testUsers, kernel.TLSCert{})
+	stream := in["streamSettings"].(M)
+	params := stream["finalmask"].(M)["quicParams"].(M)
+	if in["settings"].(M)["version"] != 2 || stream["finalMask"] != nil || params["brutalUp"] != "50 mbps" || params["brutalDown"] != "100 mbps" {
+		t.Fatal("missing Hysteria2 version or bandwidth settings")
+	}
+	requireXrayJSON(t, M{"inbounds": []M{in}})
+}
+
+func TestXrayRemovedStreamOptions(t *testing.T) {
+	for name, stream := range map[string]M{
+		"h2":            {"network": "h2"},
+		"http":          {"network": "http"},
+		"quic":          {"network": "quic"},
+		"allowInsecure": {"security": "tls", "tlsSettings": M{"allowInsecure": true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := outboundConfigToXray(model.OutboundConfig{
+				Protocol: "socks", Tag: "obsolete",
+				Settings: M{
+					"servers":        []M{{"address": "127.0.0.1", "port": 1080}},
+					"streamSettings": stream,
+				},
+			})
+			data, err := json.Marshal(M{"outbounds": []M{out}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := serial.LoadJSONConfig(bytes.NewReader(data)); err == nil {
+				t.Fatalf("Xray accepted removed option %s", name)
 			}
 		})
 	}

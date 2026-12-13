@@ -145,13 +145,9 @@ func sharedHelloKeySharesFixture(t testing.TB, shares ...utls.KeyShare) []byte {
 
 func TestSharedRealityHelloKeySharePriority(t *testing.T) {
 	x25519 := utls.KeyShare{Group: 29, Data: bytes.Repeat([]byte{11}, 32)}
-	secondX25519 := utls.KeyShare{Group: 29, Data: bytes.Repeat([]byte{17}, 32)}
 	// The pinned REALITY module takes the final 32 bytes of a 1216-byte share.
 	hybrid := utls.KeyShare{Group: 0x11ec, Data: append(make([]byte, 1184), bytes.Repeat([]byte{9}, 32)...)}
-	secondHybrid := utls.KeyShare{Group: 0x11ec, Data: append(make([]byte, 1184), bytes.Repeat([]byte{19}, 32)...)}
 	grease := utls.KeyShare{Group: 0x0a0a, Data: []byte{0}}
-	shortX25519 := utls.KeyShare{Group: 29, Data: bytes.Repeat([]byte{15}, 31)}
-	shortHybrid := utls.KeyShare{Group: 0x11ec, Data: make([]byte, 1215)}
 	for _, tc := range []struct {
 		name     string
 		shares   []utls.KeyShare
@@ -162,13 +158,6 @@ func TestSharedRealityHelloKeySharePriority(t *testing.T) {
 		{name: "hybrid_before_x25519", shares: []utls.KeyShare{hybrid, x25519}, wantByte: 11},
 		{name: "hybrid_fallback", shares: []utls.KeyShare{hybrid}, wantByte: 9},
 		{name: "grease_before_x25519", shares: []utls.KeyShare{grease, x25519}, wantByte: 11},
-		{name: "invalid_x25519_length_falls_back", shares: []utls.KeyShare{shortX25519, hybrid}, wantByte: 9},
-		{name: "first_x25519_wins", shares: []utls.KeyShare{x25519, secondX25519}, wantByte: 11},
-		{name: "first_x25519_after_hybrid_wins", shares: []utls.KeyShare{hybrid, x25519, secondX25519}, wantByte: 11},
-		{name: "invalid_x25519_before_first_valid", shares: []utls.KeyShare{shortX25519, x25519, secondX25519, hybrid}, wantByte: 11},
-		{name: "duplicate_hybrid_before_x25519", shares: []utls.KeyShare{hybrid, secondHybrid, x25519}, wantByte: 11},
-		{name: "first_hybrid_fallback_wins", shares: []utls.KeyShare{hybrid, secondHybrid}, wantByte: 9},
-		{name: "invalid_hybrid_before_first_usable", shares: []utls.KeyShare{shortHybrid, hybrid, secondHybrid}, wantByte: 9},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := sharedHelloKeySharesFixture(t, tc.shares...)
@@ -186,6 +175,41 @@ func TestSharedRealityHelloKeySharePriority(t *testing.T) {
 			}
 			if !bytes.Equal(raw, original) || !bytes.Equal(hello.raw, original) {
 				t.Fatal("key-share selection mutated the REALITY authentication transcript")
+			}
+		})
+	}
+}
+
+func TestSharedRealityHelloRejectsInvalidKeyShares(t *testing.T) {
+	x25519 := utls.KeyShare{Group: 29, Data: bytes.Repeat([]byte{11}, 32)}
+	secondX25519 := utls.KeyShare{Group: 29, Data: bytes.Repeat([]byte{17}, 32)}
+	// The pinned REALITY module takes the final 32 bytes of a 1216-byte share.
+	hybrid := utls.KeyShare{Group: 0x11ec, Data: append(make([]byte, 1184), bytes.Repeat([]byte{9}, 32)...)}
+	secondHybrid := utls.KeyShare{Group: 0x11ec, Data: append(make([]byte, 1184), bytes.Repeat([]byte{19}, 32)...)}
+	shortX25519 := utls.KeyShare{Group: 29, Data: bytes.Repeat([]byte{15}, 31)}
+	shortHybrid := utls.KeyShare{Group: 0x11ec, Data: make([]byte, 1215)}
+	for _, tc := range []struct {
+		name   string
+		shares []utls.KeyShare
+	}{
+		{name: "short_x25519_before_hybrid", shares: []utls.KeyShare{shortX25519, hybrid}},
+		{name: "duplicate_x25519", shares: []utls.KeyShare{x25519, secondX25519}},
+		{name: "duplicate_x25519_after_hybrid", shares: []utls.KeyShare{hybrid, x25519, secondX25519}},
+		{name: "invalid_x25519_before_first_valid", shares: []utls.KeyShare{shortX25519, x25519, secondX25519, hybrid}},
+		{name: "duplicate_hybrid_before_x25519", shares: []utls.KeyShare{hybrid, secondHybrid, x25519}},
+		{name: "duplicate_hybrid", shares: []utls.KeyShare{hybrid, secondHybrid}},
+		{name: "invalid_hybrid_before_first_usable", shares: []utls.KeyShare{shortHybrid, hybrid, secondHybrid}},
+		{name: "interleaved_x25519", shares: []utls.KeyShare{x25519, hybrid, secondX25519}},
+		{name: "interleaved_hybrid", shares: []utls.KeyShare{hybrid, x25519, secondHybrid}},
+		{name: "long_x25519", shares: []utls.KeyShare{hybrid, {Group: 29, Data: make([]byte, 33)}}},
+		{name: "long_hybrid", shares: []utls.KeyShare{x25519, {Group: 0x11ec, Data: make([]byte, 1217)}}},
+		{name: "short_hybrid_after_x25519", shares: []utls.KeyShare{x25519, shortHybrid}},
+		{name: "short_x25519_before_valid", shares: []utls.KeyShare{shortX25519, x25519}},
+		{name: "short_hybrid_before_valid", shares: []utls.KeyShare{shortHybrid, hybrid}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseSharedClientHello(sharedHelloKeySharesFixture(t, tc.shares...)); err == nil {
+				t.Fatal("invalid key share was accepted")
 			}
 		})
 	}
@@ -272,14 +296,18 @@ func TestSharedRealityHelloAuthenticatedChrome120(t *testing.T) {
 	otherID := [8]byte{8, 7, 6, 5, 4, 3, 2, 1}
 	unknownID := [8]byte{9, 9, 9, 9, 9, 9, 9, 9}
 	target := &sharedRealityLease{config: &goreality.Config{
-		PrivateKey: serverKey.Bytes(), ServerNames: map[string]bool{"cover.test": true},
+		PrivateKey: serverKey, ServerNames: map[string]bool{"cover.test": true},
 		ShortIds: map[[8]byte]bool{id: true},
 	}}
 	other := &sharedRealityLease{config: &goreality.Config{
-		PrivateKey: otherKey.Bytes(), ServerNames: map[string]bool{"cover.test": true},
+		PrivateKey: otherKey, ServerNames: map[string]bool{"cover.test": true},
 		ShortIds: map[[8]byte]bool{otherID: true},
 	}}
-	targets := map[[8]byte]*sharedRealityLease{id: target, otherID: other}
+	missingKeyID := [8]byte{42}
+	targets := map[[8]byte]*sharedRealityLease{
+		id: target, otherID: other,
+		missingKeyID: {config: &goreality.Config{ServerNames: map[string]bool{"cover.test": true}}},
+	}
 	record := sharedTimeoutAuthenticatedHello(t, serverKey, id)
 	tampered := bytes.Clone(record)
 	tampered[5+39] ^= 1
@@ -289,6 +317,7 @@ func TestSharedRealityHelloAuthenticatedChrome120(t *testing.T) {
 		wantReject bool
 	}{
 		{name: "registered_short_id", record: record},
+		{name: "missing_private_key", record: sharedTimeoutAuthenticatedHello(t, serverKey, missingKeyID), wantReject: true},
 		{name: "unknown_short_id", record: sharedTimeoutAuthenticatedHello(t, serverKey, unknownID), wantReject: true},
 		{name: "wrong_key_for_short_id", record: sharedTimeoutAuthenticatedHello(t, otherKey, id), wantReject: true},
 		{name: "tampered_session_id", record: tampered, wantReject: true},

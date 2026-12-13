@@ -169,7 +169,7 @@ func (x *Xray) prepareSharedReality(pb *xrayCore.Config) (*sharedRealityRuntime,
 		return nil, fmt.Errorf("shared REALITY requires an unmodified TCP/RAW REALITY stream")
 	}
 	tcpSettings, ok := memory.ProtocolSettings.(*tcp.Config)
-	if !ok || tcpSettings.HeaderSettings != nil || tcpSettings.AcceptProxyProtocol || memory.TcpmaskManager != nil ||
+	if !ok || tcpSettings.HeaderSettings != nil || tcpSettings.AcceptProxyProtocol || memory.FinalMask != nil ||
 		(memory.SocketSettings != nil && (memory.SocketSettings.AcceptProxyProtocol || memory.SocketSettings.Tproxy != internet.SocketConfig_Off)) {
 		return nil, fmt.Errorf("shared REALITY does not support TCP headers, masks, PROXY protocol or transparent proxying")
 	}

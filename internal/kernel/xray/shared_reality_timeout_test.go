@@ -141,7 +141,7 @@ func TestSharedRealityHandshakeCancellationClosesCover(t *testing.T) {
 				ids:    [][8]byte{id},
 				config: &goreality.Config{
 					Type: "tcp", Dest: "cover.test:443",
-					PrivateKey: key.Bytes(), ServerNames: map[string]bool{"cover.test": true},
+					PrivateKey: key, ServerNames: map[string]bool{"cover.test": true},
 					ShortIds: map[[8]byte]bool{id: true}, SessionTicketsDisabled: true,
 					DialContext: func(context.Context, string, string) (net.Conn, error) {
 						close(dialed)
