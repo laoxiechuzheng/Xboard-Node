@@ -17,7 +17,7 @@ func TestBuildConfigLogLevelNone(t *testing.T) {
 	kcfg := testKernelCfg
 	kcfg.LogLevel = "none"
 	nc := &panel.NodeConfig{Protocol: "vmess", ServerPort: 10086}
-	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	logCfg := cfg["log"].(M)
 
 	for key, want := range map[string]string{

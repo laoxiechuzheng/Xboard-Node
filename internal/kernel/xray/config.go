@@ -18,13 +18,17 @@ import (
 // M is a shorthand for building JSON-like maps
 type M = map[string]interface{}
 
-func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, error) {
 	var outbounds []M
 	tags := make(map[string]bool)
 
 	// Panel-defined custom outbounds (structured, converted to Xray native)
-	for _, co := range nc.CustomOutbounds {
-		outbounds = append(outbounds, outboundConfigToXray(co))
+	for i, co := range nc.CustomOutbounds {
+		out, err := outboundConfigToXray(co)
+		if err != nil {
+			return nil, fmt.Errorf("custom_outbounds[%d].%w", i, err)
+		}
+		outbounds = append(outbounds, out)
 		tags[strings.ToLower(co.Tag)] = true
 	}
 
@@ -76,7 +80,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	cfg["routing"] = buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
 	mergeCustomXray(cfg, kcfg)
-	return cfg
+	return cfg, nil
 }
 
 // Recommended xray-core policy defaults for levels.0. These mirror a
@@ -140,10 +144,13 @@ func buildXrayPolicy(kcfg config.KernelConfig) M {
 
 // The panel carries transport options inside settings. Xray expects them
 // alongside protocol settings and chains outbounds via sockopt.dialerProxy.
-func outboundConfigToXray(oc model.OutboundConfig) M {
+func outboundConfigToXray(oc model.OutboundConfig) (M, error) {
+	stream, sockopt, err := oc.XrayStreamSettings()
+	if err != nil {
+		return nil, err
+	}
 	m := M{"protocol": oc.Protocol, "tag": oc.Tag}
 	settings := maps.Clone(oc.Settings)
-	stream, _ := settings["streamSettings"].(M)
 	delete(settings, "streamSettings")
 	if len(settings) > 0 {
 		m["settings"] = settings
@@ -151,7 +158,6 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 	if oc.ProxyTag != "" {
 		merged := M{}
 		maps.Copy(merged, stream)
-		sockopt, _ := stream["sockopt"].(M)
 		options := M{}
 		maps.Copy(options, sockopt)
 		options["dialerProxy"] = oc.ProxyTag
@@ -161,7 +167,7 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 	if stream != nil {
 		m["streamSettings"] = stream
 	}
-	return m
+	return m, nil
 }
 
 func mergeRouteList(a, b []map[string]any) []map[string]any {

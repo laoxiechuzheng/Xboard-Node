@@ -841,7 +841,10 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 
 // marshalConfig builds the xray JSON config and returns the raw bytes.
 func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) ([]byte, error) {
-	cfgMap := buildConfig(cfg, nc, users, tls)
+	cfgMap, err := buildConfig(cfg, nc, users, tls)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.SharedReality != nil && cfg.SharedReality.Enabled && isSharedRealityNode(nc) {
 		// Accounting is mandatory for aliases, even with custom policy files.
 		policy := cfgMap["policy"].(M)

@@ -107,3 +107,34 @@ func TestValidateCustomOutbounds(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateCustomOutboundsStreamObjects(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stream any
+		path   string
+	}{
+		{"null", nil, ""},
+		{"network", map[string]any{"network": "tcp"}, ""},
+		{"null_sockopt", map[string]any{"sockopt": nil}, ""},
+		{"sockopt", map[string]any{"sockopt": map[string]any{"mark": 1}}, ""},
+		{"bad_stream", []any{}, "settings.streamSettings"},
+		{"bad_sockopt", map[string]any{"sockopt": "bad"}, "settings.streamSettings.sockopt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outs := []OutboundConfig{{Tag: "hop", Protocol: "socks", Settings: map[string]any{"streamSettings": tc.stream}}}
+			for _, err := range []error{ValidateCustomOutbounds(outs), ValidateCustomOutboundsForKernel(outs, "xray", nil)} {
+				if tc.path == "" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if err == nil || err.Error() != "custom_outbounds[0]."+tc.path+" must be an object" {
+					t.Fatalf("wrong validation error: %v", err)
+				}
+			}
+			if err := ValidateCustomOutboundsForKernel(outs, "singbox", nil); err != nil {
+				t.Fatalf("Xray transport validation affected sing-box: %v", err)
+			}
+		})
+	}
+}

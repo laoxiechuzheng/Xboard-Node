@@ -55,6 +55,11 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 		if err := validateOutboundSettings(i, outbound.Settings); err != nil {
 			return err
 		}
+		if kernelType == "xray" || kernelType == "" {
+			if _, _, err := outbound.XrayStreamSettings(); err != nil {
+				return fmt.Errorf("custom_outbounds[%d].%w", i, err)
+			}
+		}
 		key := strings.ToLower(tag)
 		if _, exists := seen[key]; exists {
 			return fmt.Errorf("custom_outbounds[%d].tag duplicates %q", i, tag)
@@ -80,6 +85,24 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 	}
 
 	return nil
+}
+
+// XrayStreamSettings returns the two optional transport objects. The maps
+// belong to the caller and must be copied before adding a dialer proxy.
+func (oc OutboundConfig) XrayStreamSettings() (stream, sockopt map[string]any, err error) {
+	if raw := oc.Settings["streamSettings"]; raw != nil {
+		var ok bool
+		if stream, ok = raw.(map[string]any); !ok {
+			return nil, nil, fmt.Errorf("settings.streamSettings must be an object")
+		}
+	}
+	if raw := stream["sockopt"]; raw != nil {
+		var ok bool
+		if sockopt, ok = raw.(map[string]any); !ok {
+			return nil, nil, fmt.Errorf("settings.streamSettings.sockopt must be an object")
+		}
+	}
+	return stream, sockopt, nil
 }
 
 func validateOutboundSettings(index int, settings map[string]any) error {

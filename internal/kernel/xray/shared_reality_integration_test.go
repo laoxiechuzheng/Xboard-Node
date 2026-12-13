@@ -60,7 +60,7 @@ const (
 func TestXraySharedRealityLegacyFingerprints(t *testing.T) {
 	f := srStartFixture(t, 1, 1)
 	user := f.nodes[0].primary
-	for _, fingerprint := range []string{"hellochrome_120", "hellosafari_16_0"} {
+	for _, fingerprint := range []string{"hellochrome_120", "hellosafari_16_0", "safari", "chrome"} {
 		for _, entry := range []string{"shared", "original"} {
 			t.Run(fingerprint+"/"+entry, func(t *testing.T) {
 				options := f.options(0, user)
@@ -69,8 +69,11 @@ func TestXraySharedRealityLegacyFingerprints(t *testing.T) {
 				}
 				options.fingerprint = fingerprint
 				t.Logf("REALITY %s on %s:%d", fingerprint, options.address, options.port)
+				before := f.nodes[0].last[user.ID]
 				f.successWithOptions(t, 0, user, 0, options)
 				f.assertBilling(t)
+				after := f.nodes[0].last[user.ID]
+				t.Logf("VLESS billing upload=%d download=%d", after[0]-before[0], after[1]-before[1])
 			})
 		}
 	}
@@ -912,13 +915,13 @@ func srNewFixture(t *testing.T) *srFixture {
 
 // The small fingerprint fixture needs real Xray connections but no Linux
 // /proc inventory. The full fixture still checks ownership after every start.
-func srStartFixture(t *testing.T, sites, regions int) *srFixture {
+func srStartFixture(t *testing.T, sites, regions int, curves ...tls.CurveID) *srFixture {
 	t.Helper()
 	f := &srFixture{}
 	serverNames := []string{"cover.test", "cover.site2.test", "cover.site3.test"}
 	covers := make([]string, sites)
 	for site, serverName := range serverNames[:sites] {
-		covers[site] = srCoverTarget(t, serverName)
+		covers[site] = srCoverTarget(t, serverName, curves...)
 	}
 	f.covers = covers
 	for region := 0; region < regions; region++ {
@@ -1115,8 +1118,11 @@ func srUUID(t *testing.T) string {
 	return encoded[:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:]
 }
 
-func srCoverTarget(t *testing.T, serverName string) string {
+func srCoverTarget(t *testing.T, serverName string, curves ...tls.CurveID) string {
 	t.Helper()
+	if len(curves) == 0 {
+		curves = []tls.CurveID{tls.X25519}
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate cover certificate key: %v", err)
@@ -1151,7 +1157,7 @@ func srCoverTarget(t *testing.T, serverName string) string {
 	cover.TLS = &tls.Config{
 		MinVersion:       tls.VersionTLS13,
 		MaxVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519},
+		CurvePreferences: curves,
 		NextProtos:       []string{"h2", "http/1.1"},
 		Certificates: []tls.Certificate{{
 			Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf,
@@ -1170,9 +1176,10 @@ func srCoverTarget(t *testing.T, serverName string) string {
 	}
 	state := conn.ConnectionState()
 	conn.Close()
-	if state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != "h2" {
-		t.Fatalf("cover negotiated version=%x ALPN=%q, want TLS 1.3/h2", state.Version, state.NegotiatedProtocol)
+	if state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != "h2" || state.CurveID != curves[0] {
+		t.Fatalf("cover negotiated version=%x ALPN=%q curve=%v, want TLS 1.3/h2/%v", state.Version, state.NegotiatedProtocol, state.CurveID, curves[0])
 	}
+	t.Logf("cover self-check TLS 1.3/%s curve=%v", state.NegotiatedProtocol, state.CurveID)
 	return address
 }
 

@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -37,6 +38,15 @@ func testRouteRules(r []panel.RouteRule) []model.RouteRule {
 	return model.NodeSpecFromPanel(&panel.NodeConfig{Routes: r}).Routes
 }
 
+func mustBuildConfig(t *testing.T, kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	t.Helper()
+	cfg, err := buildConfig(kcfg, nc, users, tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
 func TestBuildConfig_OutboundPriority(t *testing.T) {
 	kcfg := config.KernelConfig{
 		LogLevel: "info",
@@ -53,7 +63,7 @@ func TestBuildConfig_OutboundPriority(t *testing.T) {
 		},
 	}
 
-	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	outbounds := cfg["outbounds"].([]M)
 
 	// Since we overrode both 'direct' and 'block', the result should contain
@@ -168,7 +178,7 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 
 	for _, tc := range protocols {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := buildConfig(testKernelCfg, testNodeSpec(&tc.nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+			cfg := mustBuildConfig(t, testKernelCfg, testNodeSpec(&tc.nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
 
 			data, err := json.Marshal(cfg)
 			if err != nil {
@@ -201,7 +211,7 @@ func TestBuildConfig_VMess_Users(t *testing.T) {
 		Protocol:   "vmess",
 		ServerPort: 10086,
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -241,7 +251,7 @@ func TestBuildConfig_VLESS_Flow(t *testing.T) {
 			"server_name": "example.com",
 		},
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -413,7 +423,7 @@ func TestBuildConfig_StatsEnabled(t *testing.T) {
 		Protocol:   "vmess",
 		ServerPort: 10086,
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -442,7 +452,7 @@ func TestBuildConfig_PolicyDefaults(t *testing.T) {
 		Protocol:   "vmess",
 		ServerPort: 10086,
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -477,7 +487,7 @@ func TestBuildConfig_CustomPolicyOverrides(t *testing.T) {
 		Protocol:   "vmess",
 		ServerPort: 10086,
 	}
-	cfg := buildConfig(kcfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, kcfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -507,7 +517,7 @@ func TestBuildConfig_Shadowsocks_MultiUserTraditional(t *testing.T) {
 		ServerPort: 8388,
 		Cipher:     "aes-128-gcm",
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -540,7 +550,7 @@ func TestBuildConfig_Shadowsocks_MultiUser(t *testing.T) {
 		Cipher:     "2022-blake3-aes-128-gcm",
 		ServerKey:  "server-key",
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -564,7 +574,7 @@ func TestBuildConfig_SocksStats(t *testing.T) {
 		Protocol:   "socks",
 		ServerPort: 1080,
 	}
-	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	cfg := mustBuildConfig(t, testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 	data, _ := json.Marshal(cfg)
 
 	var parsed map[string]interface{}
@@ -664,9 +674,12 @@ func TestXrayDialerProxy(t *testing.T) {
 				settings["streamSettings"] = stream
 			}
 			before, _ := json.Marshal(settings)
-			out := outboundConfigToXray(model.OutboundConfig{
+			out, err := outboundConfigToXray(model.OutboundConfig{
 				Protocol: "socks", Tag: "chained", Settings: settings, ProxyTag: "next",
 			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			after, _ := json.Marshal(settings)
 			if !bytes.Equal(before, after) {
 				t.Fatal("conversion mutated the panel settings")
@@ -706,13 +719,16 @@ func TestXrayRemovedStreamOptions(t *testing.T) {
 		"allowInsecure": {"security": "tls", "tlsSettings": M{"allowInsecure": true}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			out := outboundConfigToXray(model.OutboundConfig{
+			out, err := outboundConfigToXray(model.OutboundConfig{
 				Protocol: "socks", Tag: "obsolete",
 				Settings: M{
 					"servers":        []M{{"address": "127.0.0.1", "port": 1080}},
 					"streamSettings": stream,
 				},
 			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			data, err := json.Marshal(M{"outbounds": []M{out}})
 			if err != nil {
 				t.Fatal(err)
@@ -721,5 +737,51 @@ func TestXrayRemovedStreamOptions(t *testing.T) {
 				t.Fatalf("Xray accepted removed option %s", name)
 			}
 		})
+	}
+}
+
+func TestXrayDialerProxySettingsTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings M
+		path     string
+	}{
+		{"nil", nil, ""},
+		{"nil_stream", M{"streamSettings": nil}, ""},
+		{"nil_sockopt", M{"streamSettings": M{"network": "tcp", "sockopt": nil}}, ""},
+		{"valid", M{"streamSettings": M{"network": "tcp", "sockopt": M{"tcpKeepAliveIdle": 30}}}, ""},
+		{"string_stream", M{"streamSettings": "tcp"}, "settings.streamSettings"},
+		{"array_stream", M{"streamSettings": []any{}}, "settings.streamSettings"},
+		{"bool_sockopt", M{"streamSettings": M{"sockopt": false}}, "settings.streamSettings.sockopt"},
+		{"array_sockopt", M{"streamSettings": M{"sockopt": []any{}}}, "settings.streamSettings.sockopt"},
+	} {
+		for _, proxy := range []string{"", "direct"} {
+			t.Run(tc.name+"/proxy="+proxy, func(t *testing.T) {
+				oc := model.OutboundConfig{Tag: "hop", Protocol: "socks", Settings: tc.settings, ProxyTag: proxy}
+				out, err := outboundConfigToXray(oc)
+				if tc.path != "" {
+					want := tc.path + " must be an object"
+					if err == nil || err.Error() != want || out != nil {
+						t.Fatalf("invalid conversion: out=%v err=%v", out, err)
+					}
+					node := &model.NodeSpec{CustomOutbounds: []model.OutboundConfig{oc}}
+					if _, err := marshalConfig(testKernelCfg, node, nil, kernel.TLSCert{}); err == nil || !strings.Contains(err.Error(), "custom_outbounds[0]."+want) {
+						t.Fatalf("marshalConfig error = %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				stream, _ := out["streamSettings"].(M)
+				options, _ := stream["sockopt"].(M)
+				if proxy == "" && options["dialerProxy"] != nil || proxy != "" && options["dialerProxy"] != proxy {
+					t.Fatalf("unexpected dialer proxy: %v", options)
+				}
+				if tc.name == "valid" && (stream["network"] != "tcp" || options["tcpKeepAliveIdle"] != 30) {
+					t.Fatalf("lost stream settings: %v", stream)
+				}
+			})
+		}
 	}
 }
