@@ -1,11 +1,3 @@
-// The socks and http inbounds of the sing-box fork swap their authenticator
-// in UpdateUsers without synchronisation while accepted connections read it,
-// a data race of the library this test drives on purpose (users change while
-// clients connect), so it is left out of race builds. The gate it checks is
-// also covered by TestConnTrackerRefusesEmptyUserOnAuthenticatingInbounds.
-
-//go:build !race
-
 package singbox
 
 import (
@@ -24,6 +16,8 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/service"
 )
 
 // recordingEchoServer echoes every connection and remembers all bytes it
@@ -72,10 +66,10 @@ func newRecordingEchoServer(t *testing.T) *recordingEchoServer {
 	return s
 }
 
-func (s *recordingEchoServer) saw(payload string) bool {
+func (s *recordingEchoServer) payload() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return bytes.Contains(s.received.Bytes(), []byte(payload))
+	return s.received.String()
 }
 
 func tunnelEcho(conn net.Conn, payload string) error {
@@ -185,8 +179,8 @@ func httpConnectDial(port int, target *net.TCPAddr, user, pass string) (net.Conn
 
 // sing's auth.NewAuthenticator returns nil for an empty user list, and the
 // SOCKS/HTTP handshakes then skip authentication. Once the last panel user is
-// gone the node must still relay nothing for anonymous clients, and serve the
-// user again once it is re-added.
+// gone the node must still relay nothing for anonymous clients. Exercise the
+// atomic authenticator swaps under -race while clients are connecting.
 func TestSocksAndHTTPRefuseAnonymousAfterLastUserRemoved(t *testing.T) {
 	type dialer func(port int, target *net.TCPAddr, user, pass string) (net.Conn, error)
 	type cycle struct {
@@ -234,7 +228,14 @@ func TestSocksAndHTTPRefuseAnonymousAfterLastUserRemoved(t *testing.T) {
 					t.Fatalf("start %s kernel: %v", protocol, err)
 				}
 				t.Cleanup(instance.Stop)
+				manager := service.FromContext[adapter.InboundManager](instance.ctx)
+				tag := protocol + "-in"
+				inbound, ok := manager.Get(tag)
+				if !ok {
+					t.Fatalf("missing %s", tag)
+				}
 
+				var want string
 				authenticatedWorks := func(stage string) {
 					t.Helper()
 					conn, err := dial(port, target.addr, user.UUID, user.UUID)
@@ -242,9 +243,11 @@ func TestSocksAndHTTPRefuseAnonymousAfterLastUserRemoved(t *testing.T) {
 						t.Fatalf("authenticated client %s: %v", stage, err)
 					}
 					defer conn.Close()
-					if err := tunnelEcho(conn, "authed-"+stage); err != nil {
+					payload := "authed-" + stage
+					if err := tunnelEcho(conn, payload); err != nil {
 						t.Fatalf("authenticated echo %s: %v", stage, err)
 					}
+					want += payload
 				}
 				// The anonymous client may get past the handshake (the inbound
 				// no longer authenticates); what matters is that nothing it sends
@@ -258,27 +261,49 @@ func TestSocksAndHTTPRefuseAnonymousAfterLastUserRemoved(t *testing.T) {
 					}
 					defer conn.Close()
 					if err := tunnelEcho(conn, payload); err == nil {
-						t.Fatalf("anonymous client was relayed %s", stage)
+						t.Errorf("anonymous client was relayed %s", stage)
 					}
-					time.Sleep(100 * time.Millisecond)
-					if target.saw(payload) {
-						t.Fatalf("anonymous payload reached the target %s", stage)
+				}
+				change := func(stage string, update func(*SingBox, model.UserSpec) error) {
+					t.Helper()
+					var clients sync.WaitGroup
+					for i := range 8 {
+						clients.Go(func() {
+							anonymousRefused(fmt.Sprintf("during %s #%d", stage, i))
+						})
+					}
+					err := update(instance, user)
+					clients.Wait()
+					if err != nil {
+						t.Fatalf("%s: %v", stage, err)
+					}
+					if current, ok := manager.Get(tag); !ok || current != inbound {
+						t.Fatalf("%s replaced the %s listener", stage, tag)
+					}
+					if got := target.payload(); got != want {
+						t.Fatalf("target data after %s = %q, want %q", stage, got, want)
 					}
 				}
 
 				anonymousRefused("with a user")
 				authenticatedWorks("with a user")
 
-				if err := c.clear(instance, user); err != nil {
-					t.Fatalf("clear users: %v", err)
-				}
+				change("clear users", c.clear)
 				anonymousRefused("after the last user was removed")
 
-				if err := c.add(instance, user); err != nil {
-					t.Fatalf("re-add user: %v", err)
-				}
+				change("re-add user", c.add)
 				authenticatedWorks("after re-adding the user")
 				anonymousRefused("after re-adding the user")
+
+				// Reusing only the original credentials could let a no-op
+				// UpdateUsers pass without changing the authenticator at all.
+				change("clear users again", c.clear)
+				user.UUID = "00000000-0000-4000-8000-000000000032"
+				change("re-add with a new UUID", c.add)
+				authenticatedWorks("with the new UUID")
+				if got := target.payload(); got != want {
+					t.Fatalf("target data = %q, want only authenticated bytes %q", got, want)
+				}
 			})
 		}
 	}

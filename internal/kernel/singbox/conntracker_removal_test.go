@@ -3,6 +3,7 @@ package singbox
 import (
 	"context"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -448,7 +449,7 @@ func TestConnTrackerConcurrentRoutingAndRemoval(t *testing.T) {
 // and UUIDs that moved to another user, and never adds a UUID.
 func TestConnTrackerRestrictUserMapOnlyShrinks(t *testing.T) {
 	tracker := NewConnTracker(0)
-	tracker.SetUserMap(map[string]int{"kept": 1, "removed": 2, "moved": 3})
+	tracker.SetUserMap(map[string]int{"kept": 1, "removed": 2, "moved": 3, "idle": 6})
 	kept := &closeFlagConn{}
 	removed := &closeFlagConn{}
 	moved := &closeFlagConn{}
@@ -456,7 +457,11 @@ func TestConnTrackerRestrictUserMapOnlyShrinks(t *testing.T) {
 	tracker.RoutedConnection(context.Background(), removed, removalMetadata("anytls", "removed"), nil, nil)
 	tracker.RoutedConnection(context.Background(), moved, removalMetadata("anytls", "moved"), nil, nil)
 
-	tracker.RestrictUserMap(map[string]int{"kept": 1, "moved": 4, "added": 5})
+	dropped := tracker.RestrictUserMap(map[string]int{"kept": 1, "moved": 4, "added": 5})
+	slices.Sort(dropped)
+	if !slices.Equal(dropped, []string{"idle", "moved", "removed"}) {
+		t.Fatalf("dropped UUIDs = %v", dropped)
+	}
 	waitClosed(t, "removed user's connection", removed.closed.Load)
 	waitClosed(t, "moved UUID's connection", moved.closed.Load)
 	stayOpen(t, "kept user's connection", kept.closed.Load)
@@ -469,7 +474,9 @@ func TestConnTrackerRestrictUserMapOnlyShrinks(t *testing.T) {
 	}
 
 	// Re-adding the removed user later must not re-admit it either.
-	tracker.RestrictUserMap(map[string]int{"kept": 1, "removed": 2})
+	if dropped := tracker.RestrictUserMap(map[string]int{"kept": 1, "removed": 2}); len(dropped) != 0 {
+		t.Fatalf("duplicate revocation of %v", dropped)
+	}
 	again := &closeFlagConn{}
 	tracker.RoutedConnection(context.Background(), again, removalMetadata("anytls", "removed"), nil, nil)
 	if !again.closed.Load() {

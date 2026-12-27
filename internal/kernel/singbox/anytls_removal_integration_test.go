@@ -2,6 +2,7 @@ package singbox
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -15,12 +16,14 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/sagernet/sing-anytls"
+	"github.com/sagernet/sing-box/adapter"
 	coreTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 	singM "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/uot"
-
-	anytls "github.com/anytls/sing-anytls"
+	"github.com/sagernet/sing/service"
 )
 
 // peerClosedConn records when the server closes the client's TCP connection.
@@ -57,7 +60,7 @@ func (c *anyTLSRemovalClient) firstConn(t *testing.T) *peerClosedConn {
 func newAnyTLSRemovalClient(t *testing.T, port int, password string) *anyTLSRemovalClient {
 	t.Helper()
 	c := &anyTLSRemovalClient{}
-	client, err := anytls.NewClient(context.Background(), anytls.ClientConfig{
+	client, err := anytls.NewClient(anytls.ClientOptions{
 		Password: password,
 		Logger:   log.NewNOPFactory().Logger(),
 		DialOut: func(ctx context.Context) (net.Conn, error) {
@@ -91,7 +94,7 @@ func (c *anyTLSRemovalClient) open(t *testing.T, target net.Addr) net.Conn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := c.client.CreateProxy(ctx, singM.SocksaddrFromNet(target))
+	stream, err := c.client.DialContext(ctx, singM.SocksaddrFromNet(target))
 	if err != nil {
 		t.Fatalf("open AnyTLS stream: %v", err)
 	}
@@ -100,24 +103,10 @@ func (c *anyTLSRemovalClient) open(t *testing.T, target net.Addr) net.Conn {
 }
 
 func anyTLSEcho(stream net.Conn, payload string) error {
-	stream.SetDeadline(time.Now().Add(3 * time.Second))
-	defer stream.SetDeadline(time.Time{})
-	if _, err := stream.Write([]byte(payload)); err != nil {
-		return err
-	}
-	response := make([]byte, len(payload))
-	_, err := io.ReadFull(stream, response)
-	return err
+	return tunnelEcho(stream, payload)
 }
 
 // anyTLSCut reports whether the server cut stream, without writing to it.
-//
-// sing-anytls v0.0.11 writes Stream.dieErr when the session's receive loop
-// closes the stream and reads it in Stream.Write without synchronization, so
-// a Write on a stream whose session dies concurrently is a data race inside
-// the library (it does not depend on why the session dies). Read is safe:
-// it returns once the receive loop closes the stream's pipe, which orders the
-// error. A stream that is still served times out instead.
 func anyTLSCut(stream net.Conn) error {
 	stream.SetReadDeadline(time.Now().Add(5 * time.Second))
 	defer stream.SetReadDeadline(time.Time{})
@@ -143,11 +132,8 @@ func waitPeerClosed(t *testing.T, what string, conn *peerClosedConn) {
 	}
 }
 
-// TestAnyTLSRemovedUserLosesSessionAndStreams drives real AnyTLS clients
-// through SingBox: removing a user (or resetting its UUID) must close its live
-// streams and the authenticated session they ride on, refuse new streams on an
-// idle pooled session, and leave other users alone.
-func TestAnyTLSRemovedUserLosesSessionAndStreams(t *testing.T) {
+func newAnyTLSEchoServer(t *testing.T) net.Addr {
+	t.Helper()
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -166,17 +152,37 @@ func TestAnyTLSRemovedUserLosesSessionAndStreams(t *testing.T) {
 			}()
 		}
 	}()
+	return echo.Addr()
+}
 
-	reserved, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+// DialContext may return before the server checks the password. Demand an
+// actual refusal, including a peer close and zero echoed bytes.
+func requireAnyTLSRejected(t *testing.T, port int, password string, target net.Addr) {
+	t.Helper()
+	client := newAnyTLSRemovalClient(t, port, password)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, err := client.client.DialContext(ctx, singM.SocksaddrFromNet(target))
+	if err == nil {
+		defer stream.Close()
+		stream.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if _, err = stream.Write([]byte("stale")); err == nil {
+			if err := anyTLSCut(stream); err != nil {
+				t.Fatalf("revoked credential: %v", err)
+			}
+		}
 	}
-	port := reserved.Addr().(*net.TCPAddr).Port
-	reserved.Close()
-	key, certificate, err := coreTLS.GenerateCertificate(nil, nil, time.Now, "anytls.test", time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
+	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatalf("revoked credential timed out: %v", err)
 	}
+	waitPeerClosed(t, "revoked credential on a new parent", client.firstConn(t))
+}
+
+// Removing or resetting a user must close its live streams and idle
+// authenticated sessions, and leave other users alone.
+func TestAnyTLSRemovedUserLosesSessionAndStreams(t *testing.T) {
+	echo := newAnyTLSEchoServer(t)
+	port := freeTCPPort(t)
 	instance := New(config.KernelConfig{
 		Type: "singbox", LogLevel: "none",
 		CustomRoute: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}},
@@ -185,18 +191,15 @@ func TestAnyTLSRemovedUserLosesSessionAndStreams(t *testing.T) {
 	kept := model.UserSpec{ID: 2, UUID: "00000000-0000-4000-8000-000000000002"}
 	reset := model.UserSpec{ID: 3, UUID: "00000000-0000-4000-8000-000000000003"}
 	users := []model.UserSpec{removed, kept, reset}
-	err = instance.Start(&model.NodeSpec{Protocol: "anytls", NodeID: 9, ServerPort: port, TLS: 1}, users, kernel.TLSCert{CertPEM: certificate, KeyPEM: key})
-	if err != nil {
-		t.Fatalf("start AnyTLS kernel: %v", err)
-	}
+	startAnyTLSRemovalKernel(t, instance, port, users)
 	t.Cleanup(instance.Stop)
 
 	removedClient := newAnyTLSRemovalClient(t, port, removed.UUID)
 	keptClient := newAnyTLSRemovalClient(t, port, kept.UUID)
 	resetClient := newAnyTLSRemovalClient(t, port, reset.UUID)
 
-	removedStream := removedClient.open(t, echo.Addr())
-	keptStream := keptClient.open(t, echo.Addr())
+	removedStream := removedClient.open(t, echo)
+	keptStream := keptClient.open(t, echo)
 	if err := anyTLSEcho(removedStream, "a1"); err != nil {
 		t.Fatalf("removed user before removal: %v", err)
 	}
@@ -204,12 +207,13 @@ func TestAnyTLSRemovedUserLosesSessionAndStreams(t *testing.T) {
 		t.Fatalf("kept user before removal: %v", err)
 	}
 	// The reset user's session is authenticated, then left idle in the pool.
-	idle := resetClient.open(t, echo.Addr())
+	idle := resetClient.open(t, echo)
 	if err := anyTLSEcho(idle, "c1"); err != nil {
 		t.Fatalf("reset user before reset: %v", err)
 	}
 	idle.Close()
-	time.Sleep(100 * time.Millisecond)
+	waitAnyTLSStreams(t, instance, 2)
+	requireParentOpen(t, resetClient.firstConn(t))
 
 	// Live stream: removal closes it and the session under it.
 	if n, err := instance.RemoveUsers([]model.UserSpec{removed}); err != nil || n != 1 {
@@ -222,27 +226,40 @@ func TestAnyTLSRemovedUserLosesSessionAndStreams(t *testing.T) {
 	if err := anyTLSEcho(keptStream, "b2"); err != nil {
 		t.Fatalf("kept user's live stream was disrupted: %v", err)
 	}
+	requireParentOpen(t, resetClient.firstConn(t))
 
-	// Idle session: after a UUID reset, a new stream on the session that
-	// authenticated with the old UUID is refused and the session closed.
+	// The idle parent must be revoked without any further client traffic.
 	resetUser := model.UserSpec{ID: reset.ID, UUID: "00000000-0000-4000-8000-0000000000c3"}
 	if _, _, err := instance.UpdateUsers([]model.UserSpec{kept, resetUser}); err != nil {
 		t.Fatalf("UpdateUsers: %v", err)
 	}
-	// Opening the stream sends its destination; the server refuses it on
-	// that alone, so the test never writes on the dying session.
-	stale := resetClient.open(t, echo.Addr())
-	if err := anyTLSCut(stale); err != nil {
-		t.Fatalf("new stream on a session authenticated with the old UUID: %v", err)
-	}
-	waitPeerClosed(t, "old UUID", resetClient.firstConn(t))
+	waitPeerClosed(t, "old UUID idle session", resetClient.firstConn(t))
+	requireAnyTLSRejected(t, port, reset.UUID, echo)
 
 	if err := anyTLSEcho(keptStream, "b3"); err != nil {
 		t.Fatalf("kept user's live stream was disrupted: %v", err)
 	}
-	fresh := newAnyTLSRemovalClient(t, port, resetUser.UUID).open(t, echo.Addr())
+	fresh := newAnyTLSRemovalClient(t, port, resetUser.UUID).open(t, echo)
 	if err := anyTLSEcho(fresh, "c3"); err != nil {
 		t.Fatalf("new UUID after reset: %v", err)
+	}
+}
+
+func waitAnyTLSStreams(t *testing.T, instance *SingBox, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, _, count, err := instance.GetUserTraffic(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("live AnyTLS streams = %d, want %d", count, want)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -266,6 +283,113 @@ func startAnyTLSRemovalKernel(t *testing.T, instance *SingBox, port int, users [
 	err = instance.Start(&model.NodeSpec{Protocol: "anytls", NodeID: 9, ServerPort: port, TLS: 1}, users, kernel.TLSCert{CertPEM: certificate, KeyPEM: key})
 	if err != nil {
 		t.Fatalf("start AnyTLS kernel: %v", err)
+	}
+}
+
+func startAnyTLSTestUser(t *testing.T) (*SingBox, int, model.UserSpec) {
+	t.Helper()
+	instance := New(config.KernelConfig{
+		Type: "singbox", LogLevel: "none",
+		CustomRoute: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}},
+	})
+	port := freeTCPPort(t)
+	user := model.UserSpec{ID: 7, UUID: "00000000-0000-4000-8000-000000000007"}
+	startAnyTLSRemovalKernel(t, instance, port, []model.UserSpec{user})
+	t.Cleanup(instance.Stop)
+	return instance, port, user
+}
+
+func anyTLSInbound(t *testing.T, instance *SingBox) adapter.Inbound {
+	t.Helper()
+	for _, in := range service.FromContext[adapter.InboundManager](instance.ctx).Inbounds() {
+		if in.Type() == "anytls" {
+			return in
+		}
+	}
+	t.Fatal("missing AnyTLS inbound")
+	return nil
+}
+
+func TestAnyTLSCredentialRotation(t *testing.T) {
+	for _, mode := range []string{"same-name-password-change", "remove-and-readd-ABA"} {
+		t.Run(mode, func(t *testing.T) {
+			echo := newAnyTLSEchoServer(t)
+			instance, port, user := startAnyTLSTestUser(t)
+			old := idleAnyTLSParent(t, instance, port, user.UUID, echo)
+			password := user.UUID
+			if mode == "same-name-password-change" {
+				// The panel normally rotates name and password together. Exercise
+				// a password-only change on the actual running inbound as well.
+				password = "new-password"
+				in := anyTLSInbound(t, instance).(adapter.UpdatableInbound[option.AnyTLSUser])
+				if err := in.UpdateUsers([]option.AnyTLSUser{{Name: user.UUID, Password: password}}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if n, err := instance.RemoveUsers([]model.UserSpec{user}); err != nil || n != 1 {
+					t.Fatalf("RemoveUsers = (%d, %v)", n, err)
+				}
+				if n, err := instance.AddUsers([]model.UserSpec{user}); err != nil || n != 1 {
+					t.Fatalf("AddUsers = (%d, %v)", n, err)
+				}
+			}
+			// Connect the new generation before waiting for the old close.
+			fresh := newAnyTLSRemovalClient(t, port, password).open(t, echo)
+			if err := anyTLSEcho(fresh, "after"); err != nil {
+				t.Fatal(err)
+			}
+			waitPeerClosed(t, mode, old)
+			if password != user.UUID {
+				requireAnyTLSRejected(t, port, user.UUID, echo)
+			}
+			if err := anyTLSEcho(fresh, "still authorized"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestAnyTLSRevokeDuringPadding(t *testing.T) {
+	instance, port, user := startAnyTLSTestUser(t)
+	in := anyTLSInbound(t, instance).(adapter.TCPInjectableInbound)
+	server, peer := net.Pipe()
+	defer server.Close()
+	defer peer.Close()
+	peer.SetDeadline(time.Now().Add(5 * time.Second))
+	done := make(chan struct{})
+	ctx := instance.ctx
+	go func() {
+		defer close(done)
+		in.NewConnection(ctx, server, adapter.InboundContext{}, nil)
+	}()
+	client := tls.Client(peer, &tls.Config{InsecureSkipVerify: true, ServerName: "anytls.test"})
+	password := sha256.Sum256([]byte(user.UUID))
+	if _, err := client.Write(append(password[:], 0, 8)); err != nil {
+		t.Fatal(err)
+	}
+	// net.Pipe is synchronous. The separate TLS record can only be accepted
+	// once the inbound authenticated the first record and started reading the
+	// eight padding bytes. Never supply the remaining seven.
+	if _, err := client.Write([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := instance.RemoveUsers([]model.UserSpec{user}); err != nil || n != 1 {
+		t.Fatalf("RemoveUsers = (%d, %v)", n, err)
+	}
+	if n, err := instance.AddUsers([]model.UserSpec{user}); err != nil || n != 1 {
+		t.Fatalf("AddUsers = (%d, %v)", n, err)
+	}
+	if err := anyTLSCut(client); err != nil {
+		t.Fatalf("revoked parent stuck in padding read: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("revoked padding reader did not exit")
+	}
+	fresh := newAnyTLSRemovalClient(t, port, user.UUID).open(t, newAnyTLSEchoServer(t))
+	if err := anyTLSEcho(fresh, "re-added"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -298,29 +422,35 @@ func TestAnyTLSRemovedUserLosesUDPOverTCPSession(t *testing.T) {
 	startAnyTLSRemovalKernel(t, instance, port, []model.UserSpec{removed, kept})
 	t.Cleanup(instance.Stop)
 
-	client := newAnyTLSRemovalClient(t, port, removed.UUID)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	stream, err := client.client.CreateProxy(ctx, uot.RequestDestination(uot.Version))
-	if err != nil {
-		t.Fatalf("open UoT stream: %v", err)
+	parents := make(map[uint8]*peerClosedConn)
+	for _, version := range []uint8{uot.LegacyVersion, uot.Version} {
+		client := newAnyTLSRemovalClient(t, port, removed.UUID)
+		stream := client.open(t, uot.RequestDestination(version))
+		packets, err := (&uot.Client{Version: version}).DialEarlyConn(stream, true, singM.SocksaddrFromNet(echo.LocalAddr()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		packets.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := packets.WriteTo([]byte("u1"), echo.LocalAddr()); err != nil {
+			t.Fatalf("UoT v%d write: %v", version, err)
+		}
+		response := make([]byte, 16)
+		if n, err := packets.Read(response); err != nil || string(response[:n]) != "u1" {
+			t.Fatalf("UoT v%d echo before removal = %q, %v", version, response[:n], err)
+		}
+		packets.SetDeadline(time.Time{})
+		parents[version] = client.firstConn(t)
 	}
-	t.Cleanup(func() { stream.Close() })
-	packets := uot.NewLazyConn(stream, uot.Request{IsConnect: true, Destination: singM.SocksaddrFromNet(echo.LocalAddr())})
-	packets.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := packets.Write([]byte("u1")); err != nil {
-		t.Fatalf("UoT write: %v", err)
+	for _, parent := range parents {
+		requireParentOpen(t, parent)
 	}
-	response := make([]byte, 16)
-	if n, err := packets.Read(response); err != nil || string(response[:n]) != "u1" {
-		t.Fatalf("UoT echo before removal = %q, %v", response[:n], err)
-	}
-	packets.SetDeadline(time.Time{})
 
 	if n, err := instance.RemoveUsers([]model.UserSpec{removed}); err != nil || n != 1 {
 		t.Fatalf("RemoveUsers = (%d, %v), want (1, nil)", n, err)
 	}
-	waitPeerClosed(t, "removed user's UoT session", client.firstConn(t))
+	for version, parent := range parents {
+		waitPeerClosed(t, fmt.Sprintf("removed user's UoT v%d session", version), parent)
+	}
 }
 
 // A full restart replaces the box; the old one keeps serving live

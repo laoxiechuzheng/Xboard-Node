@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -230,17 +231,22 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 // like SetUserMap. It never adds a UUID or moves one to another user: a
 // draining box must lose revoked credentials but never regain one, since its
 // inbounds still hold the credential set from before the restart.
-func (t *ConnTracker) RestrictUserMap(next map[string]int) {
+// The caller uses the dropped UUIDs to revoke even idle parent sessions.
+func (t *ConnTracker) RestrictUserMap(next map[string]int) []string {
 	t.usersMu.Lock()
 	kept := make(map[string]int, len(t.uuidMap))
+	var dropped []string
 	for uuid, uid := range t.uuidMap {
 		if next[uuid] == uid {
 			kept[uuid] = uid
+		} else {
+			dropped = append(dropped, uuid)
 		}
 	}
 	revoked := t.setUserMapLocked(kept)
 	t.usersMu.Unlock()
 	kickRevoked(revoked)
+	return dropped
 }
 
 // setUserMapLocked installs m and unindexes the connections it revokes; the
@@ -394,6 +400,11 @@ func (t *ConnTracker) ClearGlobalDevices() {
 
 // ─── adapter.ConnectionTracker ──────────────────────────────────────────────
 
+// Proxy inbounds account for routed TCP and UDP connections, not TUN flows.
+func (t *ConnTracker) RoutedFlow(_ context.Context, _ adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) tun.FlowTracker {
+	return nil
+}
+
 // RoutedConnection wraps a TCP conn to count bytes per-user, track IPs,
 // and optionally rate-limit. Gate-keeps device limits at connection time.
 func (t *ConnTracker) RoutedConnection(
@@ -413,7 +424,6 @@ func (t *ConnTracker) RoutedConnection(
 	// also refuses new streams of a session that authenticated before the
 	// removal (AnyTLS sessions, multiplexed streams, QUIC connections).
 	if refusesUnknown(metadata, us) {
-		closeAnyTLSSession(conn)
 		_ = conn.Close()
 		return conn
 	}
@@ -494,7 +504,6 @@ func (t *ConnTracker) RoutedPacketConnection(
 
 	// Same rule as RoutedConnection: unknown users are never served.
 	if refusesUnknown(metadata, us) {
-		closeAnyTLSSession(conn)
 		_ = conn.Close()
 		return conn
 	}
@@ -746,11 +755,9 @@ func (t *ConnTracker) closeIdleConns() {
 	}
 }
 
-// CloseByUUID force-closes every live TCP and UDP connection that
-// authenticated with uuid (and the AnyTLS session carrying it) in the
-// background, and returns how many it is closing. It does not stop the UUID
-// from connecting again: removing it from the user map (SetUserMap) does
-// that, and closes the connections by itself.
+// CloseByUUID asynchronously closes the user's tracked TCP and UDP
+// connections. SingBox separately closes parent sessions on each inbound.
+// The user can reconnect until SetUserMap revokes the credential.
 func (t *ConnTracker) CloseByUUID(uuid string) int {
 	t.usersMu.Lock()
 	var conns []userConn
@@ -960,10 +967,7 @@ func (c *trackedConn) Close() error {
 	return c.Conn.Close()
 }
 
-// kick closes the connection of a removed user together with the AnyTLS
-// session carrying it, so the client has to authenticate again.
 func (c *trackedConn) kick() {
-	closeAnyTLSSession(c.Conn)
 	_ = c.Close()
 }
 
@@ -1101,10 +1105,7 @@ func (c *trackedPacketConn) Close() error {
 	return c.PacketConn.Close()
 }
 
-// kick closes the packet connection of a removed user, and the AnyTLS
-// session of a UDP-over-TCP stream.
 func (c *trackedPacketConn) kick() {
-	closeAnyTLSSession(c.PacketConn)
 	_ = c.Close()
 }
 

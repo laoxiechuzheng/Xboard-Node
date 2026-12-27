@@ -13,11 +13,10 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/sagernet/sing-anytls"
 	coreTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/log"
 	singM "github.com/sagernet/sing/common/metadata"
-
-	anytls "github.com/anytls/sing-anytls"
 )
 
 func TestAnyTLSForceProxyProtocolTracksRealClient(t *testing.T) {
@@ -80,7 +79,7 @@ func TestAnyTLSForceProxyProtocolTracksRealClient(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			client, err := anytls.NewClient(ctx, anytls.ClientConfig{
+			client, err := anytls.NewClient(anytls.ClientOptions{
 				Password: user.UUID,
 				Logger:   log.NewNOPFactory().Logger(),
 				DialOut: func(ctx context.Context) (net.Conn, error) {
@@ -109,7 +108,7 @@ func TestAnyTLSForceProxyProtocolTracksRealClient(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { client.Close() })
-			stream, err := client.CreateProxy(ctx, singM.SocksaddrFromNet(echo.Addr()))
+			stream, err := client.DialContext(ctx, singM.SocksaddrFromNet(echo.Addr()))
 			if err != nil {
 				t.Fatalf("open authenticated AnyTLS stream: %v", err)
 			}

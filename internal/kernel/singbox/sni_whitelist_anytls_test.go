@@ -12,11 +12,10 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/sagernet/sing-anytls"
 	coreTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/log"
 	singM "github.com/sagernet/sing/common/metadata"
-
-	anytls "github.com/anytls/sing-anytls"
 )
 
 // TestAnyTLSSNIWhitelist drives a real AnyTLS client that skips certificate
@@ -87,7 +86,7 @@ func TestAnyTLSSNIWhitelist(t *testing.T) {
 
 	for _, serverName := range []string{"iosapps.itunes.apple.com", "WWW.Apple.com"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		client, err := anytls.NewClient(ctx, anytls.ClientConfig{
+		client, err := anytls.NewClient(anytls.ClientOptions{
 			Password: user.UUID,
 			Logger:   log.NewNOPFactory().Logger(),
 			DialOut:  func(ctx context.Context) (net.Conn, error) { return anyTLSWhitelistDial(ctx, port, serverName) },
@@ -96,7 +95,7 @@ func TestAnyTLSSNIWhitelist(t *testing.T) {
 			cancel()
 			t.Fatal(err)
 		}
-		stream, err := client.CreateProxy(ctx, singM.SocksaddrFromNet(echo.Addr()))
+		stream, err := client.DialContext(ctx, singM.SocksaddrFromNet(echo.Addr()))
 		if err != nil {
 			client.Close()
 			cancel()

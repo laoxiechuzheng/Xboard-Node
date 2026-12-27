@@ -59,11 +59,9 @@ type SingBox struct {
 	// Survives Reload (hot-swap) since live connections persist.
 	connTracker *ConnTracker
 
-	// draining holds the trackers of replaced boxes that still carry live
-	// connections until recycleOldBox hard-closes them. Every later revoke
-	// must reach them too, or a user revoked after a restart keeps using the
-	// old box for up to drainTimeout.
-	draining map[*ConnTracker]struct{}
+	// Later revocations must reach both streams and idle parent sessions
+	// on every box that is still draining.
+	draining map[*ConnTracker]*drainingBox
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	// Set once by SetSpeedLimitFunc and forwarded to every new ConnTracker.
@@ -72,6 +70,26 @@ type SingBox struct {
 	// deviceLimitFunc resolves a user UUID to (limit, hasLimit) for gate-keeping.
 	// Set once by SetDeviceLimitFunc and forwarded to every new ConnTracker.
 	deviceLimitFunc func(string) (int, bool)
+}
+
+type drainingBox struct {
+	tracker *ConnTracker
+	closers []adapter.UserSessionCloser
+}
+
+func collectUserSessionClosers(ctx context.Context) []adapter.UserSessionCloser {
+	if ctx == nil {
+		return nil
+	}
+	var closers []adapter.UserSessionCloser
+	if im := service.FromContext[adapter.InboundManager](ctx); im != nil {
+		for _, inb := range im.Inbounds() {
+			if closer, ok := inb.(adapter.UserSessionCloser); ok {
+				closers = append(closers, closer)
+			}
+		}
+	}
+	return closers
 }
 
 func New(cfg config.KernelConfig) *SingBox {
@@ -187,10 +205,12 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	// in s.draining until recycled so later revokes reach it as well.
 	if oldBox != nil {
 		if oldTracker != nil {
+			// recycleOldBox closes the manager and clears its inbound list.
+			oldClosers := collectUserSessionClosers(oldCtx)
 			if s.draining == nil {
-				s.draining = make(map[*ConnTracker]struct{})
+				s.draining = make(map[*ConnTracker]*drainingBox)
 			}
-			s.draining[oldTracker] = struct{}{}
+			s.draining[oldTracker] = &drainingBox{tracker: oldTracker, closers: oldClosers}
 		}
 		s.restrictDrainingLocked(buildUserMap(users))
 		go recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker, func() {
@@ -291,13 +311,11 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		nlog.Core().Debug("sing-box routing reloaded")
 	}
 
-	nopFactory := singLog.NewNOPFactory()
-
 	// Configuration hash check for inbound reconstruction
 	tlsChanged := !bytes.Equal(s.tls.CertPEM, tls.CertPEM) || !bytes.Equal(s.tls.KeyPEM, tls.KeyPEM)
 	configUsers, previousConfigUsers := users, s.users
-	if p := inboundProtocol(nodeConfig); p == "hysteria2" || p == "tuic" {
-		// HY2 and TUIC credentials are updated in stable slots without rebinding QUIC.
+	if p := inboundProtocol(nodeConfig); p == "hysteria2" || p == "tuic" || p == "anytls" {
+		// A user-only reload must preserve QUIC slots and kept AnyTLS sessions.
 		configUsers, previousConfigUsers = nil, nil
 	}
 	configChanged := tlsChanged || s.nodeConfig == nil || kernel.ComputeHash(nodeConfig, configUsers) != kernel.ComputeHash(s.nodeConfig, previousConfigUsers)
@@ -311,87 +329,8 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		s.connTracker.SetAuditSink(s.cfg.AuditSink, nodeConfig.NodeID, inboundProtocol(nodeConfig))
 	}
 
-	for _, inb := range opts.Inbounds {
-		tag := inb.Tag
-		if !configChanged {
-			if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
-				var err error
-				switch v := existing.(type) {
-				case adapter.UpdatableInbound[option.VMessUser]:
-					if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.VLESSUser]:
-					if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.TrojanUser]:
-					if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.Hysteria2User]:
-					if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
-						slots := stableHysteria2Users(s.hysteria2Users, opts.Users)
-						err = v.UpdateUsers(slots)
-						if err == nil {
-							s.hysteria2Users = slots
-						}
-					}
-				case adapter.UpdatableShadowsocksInbound:
-					if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
-						err = v.UpdateUsersByOptions(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.TUICUser]:
-					if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
-						slots := stableTUICUsers(s.tuicUsers, opts.Users)
-						err = v.UpdateUsers(slots)
-						if err == nil {
-							s.tuicUsers = slots
-						}
-					}
-				case adapter.UpdatableInbound[option.AnyTLSUser]:
-					if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.MieruUser]:
-					if opts, ok := inb.Options.(*option.MieruInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[auth.User]:
-					switch opts := inb.Options.(type) {
-					case *option.NaiveInboundOptions:
-						err = v.UpdateUsers(opts.Users)
-					case *option.SocksInboundOptions:
-						err = v.UpdateUsers(opts.Users)
-					case *option.HTTPMixedInboundOptions:
-						err = v.UpdateUsers(opts.Users)
-					}
-				}
-				if err == nil {
-					continue
-				}
-				nlog.Core().Warn("incremental update failed, falling back to recreate", "tag", tag, "error", err)
-			}
-		}
-
-		// Config mismatch or incremental update failure: Reconstruct Inbound.
-		// Remove the existing inbound first so im.Create() can bind the same port.
-		// im.Create() cannot atomically swap a TCP listener — it tries to start the
-		// new socket before the old one is closed, causing "address already in use".
-		// The brief listen gap (< 1 ms) is far less disruptive than a full restart.
-		_ = im.Remove(tag) // ignore error when tag doesn't exist yet
-		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
-		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
-			return fmt.Errorf("recreate inbound %s: %w", tag, err)
-		}
-		s.hysteria2Users = nil
-		if options, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
-			s.hysteria2Users = append([]option.Hysteria2User(nil), options.Users...)
-		}
-		s.tuicUsers = nil
-		if options, ok := inb.Options.(*option.TUICInboundOptions); ok {
-			s.tuicUsers = append([]option.TUICUser(nil), options.Users...)
-		}
+	if err := s.applyInboundsLocked(im, router, opts.Inbounds, users, configChanged); err != nil {
+		return err
 	}
 
 	nlog.Core().Debug("sing-box reloaded", "users", len(users))
@@ -595,6 +534,22 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 // the draining ones to it. Must be called with s.mu held.
 func (s *SingBox) publishUserMapLocked(users []model.UserSpec) {
 	m := buildUserMap(users)
+	// AnyTLS uses the UUID as both name and password. Moving that UUID to
+	// another panel account leaves its credential pair unchanged, so the
+	// inbound cannot infer that the previous owner's sessions must end.
+	if s.nodeConfig != nil && inboundProtocol(s.nodeConfig) == "anytls" {
+		var moved []string
+		for _, old := range s.users {
+			if uid, ok := m[old.UUID]; ok && uid != old.ID {
+				moved = append(moved, old.UUID)
+			}
+		}
+		if len(moved) > 0 {
+			for _, closer := range collectUserSessionClosers(s.ctx) {
+				closer.CloseUserSessions(moved...)
+			}
+		}
+	}
 	if s.connTracker != nil {
 		s.connTracker.SetUserMap(m)
 	}
@@ -606,8 +561,12 @@ func (s *SingBox) publishUserMapLocked(users []model.UserSpec) {
 // (or a UUID moved to another user) after the restart must not regain it.
 // Must be called with s.mu held.
 func (s *SingBox) restrictDrainingLocked(m map[string]int) {
-	for tracker := range s.draining {
-		tracker.RestrictUserMap(m)
+	for _, d := range s.draining {
+		if dropped := d.tracker.RestrictUserMap(m); len(dropped) > 0 {
+			for _, closer := range d.closers {
+				closer.CloseUserSessions(dropped...)
+			}
+		}
 	}
 }
 
@@ -635,8 +594,6 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 		return fmt.Errorf("router not available")
 	}
 
-	nopFactory := singLog.NewNOPFactory()
-
 	// Publish the user map before the inbounds change: the tracker refuses
 	// connections of users missing from it, so a just-added user must be in
 	// the map before an inbound can authenticate it. Removed users (and old
@@ -646,68 +603,41 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 		s.connTracker.SetAuditSink(s.cfg.AuditSink, s.nodeConfig.NodeID, inboundProtocol(s.nodeConfig))
 	}
 
-	for _, inb := range opts.Inbounds {
-		tag := inb.Tag
-		if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
-			var err error
-			switch v := existing.(type) {
-			case adapter.UpdatableInbound[option.VMessUser]:
-				if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.VLESSUser]:
-				if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.TrojanUser]:
-				if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.Hysteria2User]:
-				if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
-					slots := stableHysteria2Users(s.hysteria2Users, opts.Users)
-					err = v.UpdateUsers(slots)
-					if err == nil {
-						s.hysteria2Users = slots
-					}
-				}
-			case adapter.UpdatableShadowsocksInbound:
-				if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
-					err = v.UpdateUsersByOptions(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.TUICUser]:
-				if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
-					slots := stableTUICUsers(s.tuicUsers, opts.Users)
-					err = v.UpdateUsers(slots)
-					if err == nil {
-						s.tuicUsers = slots
-					}
-				}
-			case adapter.UpdatableInbound[option.AnyTLSUser]:
-				if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.MieruUser]:
-				if opts, ok := inb.Options.(*option.MieruInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[auth.User]:
-				switch opts := inb.Options.(type) {
-				case *option.NaiveInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				case *option.SocksInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				case *option.HTTPMixedInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				}
+	if err := s.applyInboundsLocked(im, router, opts.Inbounds, users, false); err != nil {
+		return err
+	}
+	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
+	return nil
+}
+
+// Reload and user-only changes must share the same fallback. An unsupported
+// updater or an option type mismatch cannot silently leave stale credentials.
+func (s *SingBox) applyInboundsLocked(im adapter.InboundManager, router adapter.Router, inbounds []option.Inbound, users []model.UserSpec, configChanged bool) error {
+	nopFactory := singLog.NewNOPFactory()
+	// A protocol change also changes the tag. Retire the previous listeners
+	// before binding even when none of their tags exist in the new config.
+	if configChanged {
+		for _, existing := range im.Inbounds() {
+			if err := s.removeInboundLocked(im, existing, users); err != nil {
+				return err
 			}
-			if err == nil {
+		}
+	}
+
+	for _, inb := range inbounds {
+		tag := inb.Tag
+		if existing, found := im.Get(tag); !configChanged && found {
+			matched, err := s.updateInboundUsersLocked(existing, inb)
+			if matched && err == nil {
 				continue
 			}
-			nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
+			if err != nil {
+				nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
+			}
+			if err := s.removeInboundLocked(im, existing, users); err != nil {
+				return err
+			}
 		}
-
-		_ = im.Remove(tag)
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
 		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
 			return fmt.Errorf("recreate inbound %s: %w", tag, err)
@@ -722,8 +652,88 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 		}
 	}
 
-	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
 	return nil
+}
+
+func (s *SingBox) removeInboundLocked(im adapter.InboundManager, existing adapter.Inbound, users []model.UserSpec) error {
+	// Remove only closes the listener. This instance's context lives on,
+	// so retire the old authenticator as well, including handshakes that
+	// were accepted but have not presented credentials yet.
+	if closer, ok := existing.(adapter.UserSessionCloser); ok {
+		_, removed := kernel.UserDiff(s.users, users)
+		if len(removed) > 0 {
+			dropped := make([]string, len(removed))
+			for i, user := range removed {
+				dropped[i] = user.UUID
+			}
+			closer.CloseUserSessions(dropped...)
+		}
+		if old, ok := existing.(adapter.UpdatableInbound[option.AnyTLSUser]); ok {
+			if err := old.UpdateUsers(nil); err != nil {
+				return fmt.Errorf("retire inbound %s: %w", existing.Tag(), err)
+			}
+		}
+	}
+	if err := im.Remove(existing.Tag()); err != nil {
+		return fmt.Errorf("remove inbound %s: %w", existing.Tag(), err)
+	}
+	return nil
+}
+
+func (s *SingBox) updateInboundUsersLocked(existing adapter.Inbound, inb option.Inbound) (bool, error) {
+	if existing.Type() != inb.Type {
+		return false, nil
+	}
+	matched := false
+	var err error
+	switch v := existing.(type) {
+	case adapter.UpdatableInbound[option.VMessUser]:
+		if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
+			matched, err = true, v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.VLESSUser]:
+		if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
+			matched, err = true, v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.TrojanUser]:
+		if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
+			matched, err = true, v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.Hysteria2User]:
+		if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
+			slots := stableHysteria2Users(s.hysteria2Users, opts.Users)
+			matched, err = true, v.UpdateUsers(slots)
+			if err == nil {
+				s.hysteria2Users = slots
+			}
+		}
+	case adapter.UpdatableShadowsocksInbound:
+		if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
+			matched, err = true, v.UpdateUsersByOptions(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.TUICUser]:
+		if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
+			slots := stableTUICUsers(s.tuicUsers, opts.Users)
+			matched, err = true, v.UpdateUsers(slots)
+			if err == nil {
+				s.tuicUsers = slots
+			}
+		}
+	case adapter.UpdatableInbound[option.AnyTLSUser]:
+		if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
+			matched, err = true, v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[auth.User]:
+		switch opts := inb.Options.(type) {
+		case *option.NaiveInboundOptions:
+			matched, err = true, v.UpdateUsers(opts.Users)
+		case *option.SocksInboundOptions:
+			matched, err = true, v.UpdateUsers(opts.Users)
+		case *option.HTTPInboundOptions:
+			matched, err = true, v.UpdateUsers(opts.Users)
+		}
+	}
+	return matched, err
 }
 
 // ─── Observability ──────────────────────────────────────────────────────────
@@ -751,6 +761,16 @@ func (s *SingBox) trackersSafe() []*ConnTracker {
 	return trackers
 }
 
+func (s *SingBox) sessionClosersSafe() []adapter.UserSessionCloser {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	closers := collectUserSessionClosers(s.ctx)
+	for _, d := range s.draining {
+		closers = append(closers, d.closers...)
+	}
+	return closers
+}
+
 // CloseConnection force-closes a specific connection by its ID.
 func (s *SingBox) CloseConnection(_ context.Context, connID string) error {
 	trackers := s.trackersSafe()
@@ -775,6 +795,9 @@ func (s *SingBox) CloseConnection(_ context.Context, connID string) error {
 func (s *SingBox) CloseUserConnections(_ context.Context, uuid string) error {
 	for _, ct := range s.trackersSafe() {
 		ct.CloseByUUID(uuid)
+	}
+	for _, closer := range s.sessionClosersSafe() {
+		closer.CloseUserSessions(uuid)
 	}
 	return nil
 }

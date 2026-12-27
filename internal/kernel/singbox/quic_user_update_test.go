@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
@@ -109,7 +110,9 @@ func TestQUICUserUpdatesKeepRemainingUsersConnections(t *testing.T) {
 			}
 			hysteria2AssertCut(t, resetTCP)
 			stillServed("another user's UUID reset")
-			hysteria2TCPEcho(t, hysteria2OpenTCP(t, server.ctx, quicTestUserClient(t, server.ctx, protocol, port, renewed.UUID, cert), tcpTarget))
+			renewedClient := quicTestUserClient(t, server.ctx, protocol, port, renewed.UUID, cert)
+			renewedTCP := hysteria2OpenTCP(t, server.ctx, renewedClient, tcpTarget)
+			hysteria2TCPEcho(t, renewedTCP)
 
 			// A user-only Reload keeps the listener, the tracker and the slots.
 			if err := server.Reload(node, []model.UserSpec{limited, renewed, added}, cert); err != nil {
@@ -118,6 +121,30 @@ func TestQUICUserUpdatesKeepRemainingUsersConnections(t *testing.T) {
 			stillServed("a user-only reload")
 			// New streams on the kept user's existing QUIC session still work.
 			hysteria2OpenTCP(t, server.ctx, keptClient, tcpTarget)
+
+			// Moving a UUID to a different panel account must not transfer the
+			// previous owner's authenticated QUIC session or charge the new one.
+			moved := model.UserSpec{ID: 55, UUID: renewed.UUID}
+			if a, r, err := server.UpdateUsers([]model.UserSpec{limited, moved, added}); err != nil || a != 1 || r != 1 {
+				t.Fatalf("ownership change = (%d, %d, %v), want (1, 1, nil)", a, r, err)
+			}
+			hysteria2AssertCut(t, renewedTCP)
+			stale, err := renewedClient.DialConn(server.ctx, tcpTarget)
+			if err != nil {
+				t.Fatalf("open stream on existing QUIC session: %v", err)
+			}
+			defer stale.Close()
+			if err := stale.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stale.Write([]byte("previous-owner")); err != nil {
+				t.Fatalf("send request on existing QUIC session: %v", err)
+			}
+			hysteria2AssertCut(t, stale)
+			stillServed("a UUID ownership change")
+			if traffic, _, _ := server.connTracker.GetUserTraffic(); traffic[moved.ID] != [2]int64{} {
+				t.Fatalf("new owner charged for prior session: %v", traffic[moved.ID])
+			}
 		})
 	}
 }
