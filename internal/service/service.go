@@ -43,7 +43,7 @@ type Service struct {
 	certRenewedFn func() bool
 	auditClient   *audit.Handle
 
-	lastConfig *model.NodeSpec
+	lastConfig *model.NodeSpec // latest validated desired config, retained for retries
 	lastUsers  []model.UserSpec
 
 	// nodeLog is the logger with node context for this service instance.
@@ -60,7 +60,7 @@ type Service struct {
 	pullInterval int // seconds
 
 	lastUserHash   string     // hash of user list for change detection
-	lastConfigHash string     // hash of full config for change detection
+	lastConfigHash string     // reconciled config hash, empty when application failed
 	pullBackoff    apiBackoff // backoff for panel pull failures
 	pushBackoff    apiBackoff // backoff for panel push failures
 
@@ -89,9 +89,8 @@ type Service struct {
 	userEventMarks      []userEventMark
 	userEventMarksFloor uint64
 	// configEventSeq counts pushed configs (sync.config) received by the event
-	// loop, applied or equal to the running one. A pulled config read before
-	// one of them is older than the config now running, so it is discarded
-	// instead of rolling the kernel back.
+	// loop, even when unchanged or awaiting retry. An older pull must not
+	// supersede the most recent validated push.
 	configEventSeq atomic.Uint64
 	// stalePullDiscards counts consecutive pull results that carried stale
 	// data (main goroutine only). Each one schedules a jittered re-pull, up to
@@ -391,7 +390,6 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	s.metricsMu.Lock()
 	s.lastConfig = bootstrap.Config
 	s.metricsMu.Unlock()
-	s.lastConfigHash = computeConfigHash(bootstrap.Config)
 	s.updateUserState(bootstrap.Users)
 
 	nlog.Core().Info("initial snapshot ready",
@@ -401,6 +399,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	)
 
 	if len(bootstrap.Users) == 0 {
+		s.lastConfigHash = computeConfigHash(bootstrap.Config)
 		nlog.Core().Warn("no users, kernel will not start until users are available")
 		s.markMailboxReadyAndDrain(ctx)
 		return nil
@@ -706,13 +705,11 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if s.nodeLog == nil {
 			s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
 		}
-		s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(event.Users)))
 		s.metricsMu.Lock()
 		s.lastConfig = event.Config
 		s.metricsMu.Unlock()
-		s.lastConfigHash = newConfigHash
 		s.configEventSeq.Add(1)
-		// The running config now differs from the last REST snapshot. Keeping
+		// The desired config may differ from the last REST snapshot. Keeping
 		// its ETag would let a panel that returns to that snapshot (ABA, with
 		// the reverse push lost) answer the next reconciliation pull with 304,
 		// leaving this config in place.
@@ -1026,11 +1023,9 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	staleConfig := result.config != nil && result.configEventSeq != s.configEventSeq.Load() &&
 		result.configHash != s.lastConfigHash
 	if staleConfig {
-		// A WS sync.config was applied after this pull read the panel, so the
-		// pulled config may be older than the running one: applying it would
-		// restart the kernel with the old config. Drop it (a pending cert
-		// renewal still restarts with the current config) and drop its ETag,
-		// in case it was newer after all.
+		// A validated WS sync.config arrived after this pull started.
+		// Keep that desired config even if its first application failed.
+		// A pending cert renewal still uses it. Discard the older ETag too.
 		result.config = nil
 		s.invalidateConfigCache()
 	}
@@ -1067,14 +1062,10 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			if s.nodeLog == nil {
 				s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
 			}
-			s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
 			s.metricsMu.Lock()
 			s.lastConfig = result.config
 			s.metricsMu.Unlock()
-			s.lastConfigHash = result.configHash
-			if s.applyRemoteOverrides(ctx, result.config) {
-				configChanged = true
-			}
+			s.applyRemoteOverrides(ctx, result.config)
 		}
 	}
 
@@ -1159,16 +1150,26 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 	s.lastUserHash = hash
 }
 
+func (s *Service) recordAppliedConfig(nc *model.NodeSpec, users []model.UserSpec) {
+	s.appliedState.Config = nc
+	s.appliedState.Users = users
+	s.lastConfigHash = computeConfigHash(nc)
+}
+
 // startKernel starts (or restarts) the kernel with the given config/users and
 // records the successfully applied state. Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 	if err := s.kernel.Start(nc, users, s.cert.TLSCert()); err != nil {
 		nlog.Core().Error("failed to start kernel", "error", err)
+		// Poll cached its ETag on receipt. Allow a full REST retry and a
+		// same-hash WS retry, including a failed certificate-only reload.
+		// Keep appliedState and the push generation intact.
+		s.lastConfigHash = ""
+		s.invalidateConfigCache()
 		return false
 	}
 
-	s.appliedState.Config = nc
-	s.appliedState.Users = users
+	s.recordAppliedConfig(nc, users)
 
 	// Initialize node logger on first successful start
 	if s.nodeLog == nil {
@@ -1367,26 +1368,27 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 			}
 			s.kernel.Stop()
 			s.appliedState.Users = nil
+			// The desired stopped state is reconciled. The first future
+			// users start the kernel with the staged configuration.
+			s.lastConfigHash = computeConfigHash(s.lastConfig)
 		}
 		return
 	}
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
-	if configChanged && s.kernel.IsRunning() {
+	if s.kernel.IsRunning() {
 		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
-			s.startKernel(s.lastConfig, s.lastUsers)
 		} else {
-			s.appliedState.Config = s.lastConfig
-			s.appliedState.Users = s.lastUsers
+			s.recordAppliedConfig(s.lastConfig, s.lastUsers)
 			if s.nodeLog != nil {
 				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
 			}
+			return
 		}
-	} else if !s.kernel.IsRunning() {
-		s.startKernel(s.lastConfig, s.lastUsers)
 	}
+	s.startKernel(s.lastConfig, s.lastUsers)
 }
 
 func (s *Service) trackAndEnforce(ctx context.Context) {

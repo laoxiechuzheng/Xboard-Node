@@ -232,9 +232,10 @@ func TestConnTrackerNaiveResolvesUserIDAndClosesOnRemoval(t *testing.T) {
 func TestConnTrackerRegistrationRechecksUserMap(t *testing.T) {
 	tracker := NewConnTracker(0)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	grant := tracker.uuidMap["uuid-1"]
 	tracker.SetUserMap(map[string]int{})
 	tracker.usersMu.Lock()
-	ok := tracker.registerLocked("uuid-1", 1, "sb-x", &trackedConn{})
+	ok := tracker.registerLocked("uuid-1", grant, "sb-x", &trackedConn{})
 	tracker.usersMu.Unlock()
 	if ok {
 		t.Fatal("a connection of a removed user was registered")
@@ -254,7 +255,8 @@ func registerSlowKick(t *testing.T, tracker *ConnTracker, uuid string, uid int, 
 	t.Helper()
 	conn := &slowKickConn{}
 	tracker.usersMu.Lock()
-	ok := tracker.registerLocked(uuid, uid, connID, conn)
+	grant := tracker.uuidMap[uuid]
+	ok := grant.id == uid && tracker.registerLocked(uuid, grant, connID, conn)
 	tracker.usersMu.Unlock()
 	if !ok {
 		t.Fatalf("could not register %s", connID)

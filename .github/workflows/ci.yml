@@ -44,6 +44,7 @@ jobs:
             github.com/sagernet/sing-box/common/tls \
             github.com/sagernet/sing-box/adapter/inbound \
             github.com/sagernet/sing-box/route \
+            github.com/sagernet/sing-box/route/rule \
             github.com/sagernet/sing-box/protocol/mieru \
             github.com/xtls/reality \
             github.com/xtls/xray-core/features/bandwidth \

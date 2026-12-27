@@ -22,6 +22,7 @@ type fakeKernel struct {
 	running bool
 
 	startErr  error
+	reloadErr error
 	updateErr error
 	addErr    error
 
@@ -63,7 +64,7 @@ func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, 
 	_, _ = users, tls
 	f.reloadCalls++
 	f.reloadConfig = nodeConfig
-	return nil
+	return f.reloadErr
 }
 func (f *fakeKernel) AddUsers(users []model.UserSpec) (int, error) {
 	f.addCalls++

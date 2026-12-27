@@ -16,8 +16,8 @@ import (
 
 // RevokeUsers retires parents synchronously, but transport Close is async.
 // A stream already queued for routing can reach the tracker after a UUID
-// changes hands. Bind the panel ID at authentication, restore the public
-// UUID before rule matching, and check that ID again in the tracker.
+// is revoked and then reassigned, even to the same ID. Bind the full grant
+// at authentication and restore the public UUID before rule matching.
 type anyTLSOwnerRegistry struct {
 	adapter.InboundRegistry
 	tracker *ConnTracker
@@ -55,11 +55,11 @@ type ownedAnyTLS struct {
 	anyTLSInboundAPI
 	tracker *ConnTracker
 	mu      sync.Mutex
-	owners  map[string]int
+	owners  map[string]userGrant
 }
 
-func anyTLSAuthName(uuid string, id int) string {
-	return strconv.Itoa(id) + ":" + uuid
+func anyTLSAuthName(uuid string, grant userGrant) string {
+	return strconv.Itoa(grant.id) + ":" + strconv.FormatUint(grant.generation, 10) + ":" + uuid
 }
 
 func (in *ownedAnyTLS) bind(users []option.AnyTLSUser) []option.AnyTLSUser {
@@ -70,8 +70,8 @@ func (in *ownedAnyTLS) bind(users []option.AnyTLSUser) []option.AnyTLSUser {
 	in.tracker.usersMu.RUnlock()
 	bound := make([]option.AnyTLSUser, 0, len(users))
 	for _, user := range users {
-		if uid, ok := in.owners[user.Name]; ok {
-			user.Name = anyTLSAuthName(user.Name, uid)
+		if grant, ok := in.owners[user.Name]; ok {
+			user.Name = anyTLSAuthName(user.Name, grant)
 			bound = append(bound, user)
 		}
 	}
@@ -88,8 +88,8 @@ func (in *ownedAnyTLS) UpdateUsers(users []option.AnyTLSUser) error {
 func (in *ownedAnyTLS) resolve(users []string) []string {
 	names := make([]string, 0, len(users))
 	for _, uuid := range users {
-		if uid, ok := in.owners[uuid]; ok {
-			names = append(names, anyTLSAuthName(uuid, uid))
+		if grant, ok := in.owners[uuid]; ok {
+			names = append(names, anyTLSAuthName(uuid, grant))
 		}
 	}
 	return names
@@ -111,13 +111,18 @@ type anyTLSOwnerRouter struct{ adapter.Router }
 type anyTLSOwnerKey struct{}
 
 func withAnyTLSOwner(ctx context.Context, metadata *adapter.InboundContext) context.Context {
-	rawID, uuid, found := strings.Cut(metadata.User, ":")
+	rawID, rest, _ := strings.Cut(metadata.User, ":")
+	rawGeneration, uuid, found := strings.Cut(rest, ":")
 	id, err := strconv.Atoi(rawID)
 	if !found || err != nil || id <= 0 || uuid == "" {
 		return nil
 	}
+	generation, err := strconv.ParseUint(rawGeneration, 10, 64)
+	if err != nil || generation == 0 {
+		return nil
+	}
 	metadata.User = uuid
-	return context.WithValue(ctx, anyTLSOwnerKey{}, id)
+	return context.WithValue(ctx, anyTLSOwnerKey{}, userGrant{id: id, generation: generation})
 }
 
 func (r anyTLSOwnerRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {

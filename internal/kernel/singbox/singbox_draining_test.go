@@ -425,6 +425,7 @@ type gatedAnyTLSInbound struct {
 	adapter.UpdatableInbound[option.AnyTLSUser]
 	adapter.UserSessionCloser
 	afterRevoke, beforeUpdate func()
+	pausedUUID                string
 }
 
 func (in *gatedAnyTLSInbound) RevokeUsers(users ...string) int {
@@ -434,7 +435,12 @@ func (in *gatedAnyTLSInbound) RevokeUsers(users ...string) int {
 }
 
 func (in *gatedAnyTLSInbound) UpdateUsers(users []option.AnyTLSUser) error {
-	in.beforeUpdate()
+	for _, user := range users {
+		if user.Name == in.pausedUUID {
+			in.beforeUpdate()
+			break
+		}
+	}
 	return in.UpdatableInbound.UpdateUsers(users)
 }
 
@@ -489,9 +495,47 @@ func rejectLateAnyTLS(t *testing.T, conn net.Conn, uuid string) {
 	}
 }
 
+func TestAnyTLSGrantLifetime(t *testing.T) {
+	tracker := NewConnTracker(0)
+	users := map[string]int{"same": 7}
+	tracker.SetUserMap(users)
+	first := tracker.uuidMap["same"]
+	if first.generation == 0 {
+		t.Fatal("zero is not a valid generation")
+	}
+	tracker.SetUserMap(map[string]int{"same": 7, "other": 8})
+	tracker.RestrictUserMap(users)
+	if tracker.uuidMap["same"] != first {
+		t.Fatal("a continuous grant changed on publication or restriction")
+	}
+	tracker.SetUserMap(nil)
+	tracker.SetUserMap(users)
+	renewed := tracker.uuidMap["same"]
+	replacement := NewConnTracker(0)
+	replacement.SetUserMap(users)
+	if renewed.generation <= first.generation || replacement.uuidMap["same"].generation <= renewed.generation {
+		t.Fatal("reused an old generation on regrant or replacement")
+	}
+
+	for _, name := range []string{"7:same", "7:0:same", "7:-1:same", "7:18446744073709551616:same", "0:1:same", "7:1:"} {
+		metadata := removalMetadata("anytls", name)
+		if withAnyTLSOwner(t.Context(), &metadata) != nil {
+			t.Fatalf("accepted malformed identity %q", name)
+		}
+	}
+}
+
 func TestAnyTLSOwnerChangePublicationBarrier(t *testing.T) {
+	t.Run("new-owner", func(t *testing.T) { testAnyTLSOwnerChangePublicationBarrier(t, false) })
+	t.Run("same-owner-regrant", func(t *testing.T) { testAnyTLSOwnerChangePublicationBarrier(t, true) })
+}
+
+func testAnyTLSOwnerChangePublicationBarrier(t *testing.T, regrant bool) {
 	instance, port, original := startAnyTLSTestUser(t)
 	moved := model.UserSpec{ID: 80, UUID: original.UUID}
+	if regrant {
+		moved = original
+	}
 	kept := model.UserSpec{ID: 81, UUID: "00000000-0000-4000-8000-000000000081"}
 	if _, err := instance.AddUsers([]model.UserSpec{kept}); err != nil {
 		t.Fatal(err)
@@ -509,8 +553,8 @@ func TestAnyTLSOwnerChangePublicationBarrier(t *testing.T) {
 		}
 	}
 	keptEcho()
-	// Hold both paths between resolving A and registering a stream. Let
-	// them finish only after B is current, then check billing and audit.
+	// Hold both paths between resolution and registration. Let them finish
+	// only after the next grant is current, then check billing and audit.
 	pauseStreams, waitStream, releaseStreams := anyTLSBarrier(t)
 	instance.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
 		if uuid == original.UUID {
@@ -536,30 +580,50 @@ func TestAnyTLSOwnerChangePublicationBarrier(t *testing.T) {
 	waitStream()
 	late := acceptedAnyTLS(t, port)
 	// Simulate streams already dequeued by sing-anytls with A's authenticated
-	// identity, but still waiting for route selection when the owner changes.
-	queued := removalMetadata("anytls", anyTLSAuthName(original.UUID, original.ID))
+	// identity, but still waiting for route selection when the grant changes.
+	inbound := anyTLSInbound(t, instance).(*ownedAnyTLS)
+	names := func() []string {
+		inbound.mu.Lock()
+		defer inbound.mu.Unlock()
+		bound := inbound.resolve([]string{original.UUID, kept.UUID})
+		if len(bound) != 2 {
+			t.Fatalf("unexpected grant names: %v", bound)
+		}
+		return bound
+	}
+	previous := names()
+	queued := removalMetadata("anytls", previous[0])
 	queuedCtx := withAnyTLSOwner(t.Context(), &queued)
-	if queued.User != original.UUID {
+	if queuedCtx == nil || queued.User != original.UUID {
 		t.Fatal("route selection must see the original UUID")
 	}
 	afterRevoke, waitRevoke, releaseRevoke := anyTLSBarrier(t)
 	beforeUpdate, waitUpdate, releaseUpdate := anyTLSBarrier(t)
-	inbound := anyTLSInbound(t, instance)
 	manager := &gatedAnyTLSManager{InboundManager: instance.box.Inbound(), inbound: &gatedAnyTLSInbound{
-		UpdatableInbound:  inbound.(adapter.UpdatableInbound[option.AnyTLSUser]),
-		UserSessionCloser: inbound.(adapter.UserSessionCloser),
+		UpdatableInbound:  inbound,
+		UserSessionCloser: inbound,
+		pausedUUID:        original.UUID,
 		afterRevoke:       afterRevoke, beforeUpdate: beforeUpdate,
 	}}
 	instance.ctx = service.ContextWith[adapter.InboundManager](service.ExtendContext(instance.ctx), manager)
 	done := make(chan error, 1)
 	go func() {
+		if regrant {
+			if _, err := instance.RemoveUsers([]model.UserSpec{original}); err != nil {
+				done <- err
+				return
+			}
+			_, err := instance.AddUsers([]model.UserSpec{original})
+			done <- err
+			return
+		}
 		_, _, err := instance.UpdateUsers([]model.UserSpec{kept, moved})
 		done <- err
 	}()
 	requireOwner := func(id int) {
 		t.Helper()
 		tracker.usersMu.RLock()
-		got := tracker.uuidMap[original.UUID]
+		got := tracker.uuidMap[original.UUID].id
 		tracker.usersMu.RUnlock()
 		if got != id {
 			t.Fatalf("owner at barrier = %d, want %d", got, id)
@@ -580,13 +644,19 @@ func TestAnyTLSOwnerChangePublicationBarrier(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	current := names()
+	if current[0] == previous[0] || current[1] != previous[1] {
+		t.Errorf("wrong grant transition: previous=%v current=%v", previous, current)
+	}
 	releaseStreams()
 	waitClosed(t, "old streams", func() bool { return tracker.ActiveCount() == 1 })
 	delayedTCP, delayedUoT := &closeFlagConn{}, &closeFlagPacketConn{}
-	tracker.RoutedConnection(queuedCtx, delayedTCP, queued, nil, nil)
-	tracker.RoutedPacketConnection(queuedCtx, delayedUoT, queued, nil, nil)
+	delayedStream := tracker.RoutedConnection(queuedCtx, delayedTCP, queued, nil, nil)
+	delayedPackets := tracker.RoutedPacketConnection(queuedCtx, delayedUoT, queued, nil, nil)
 	if !delayedTCP.closed.Load() || !delayedUoT.closed.Load() {
-		t.Fatal("an old queued stream was registered under the new owner")
+		delayedStream.Close()
+		delayedPackets.Close()
+		t.Error("an old queued stream was registered under the new grant")
 	}
 	keptEcho()
 	traffic, _, _ := tracker.GetUserTraffic()
@@ -602,9 +672,9 @@ func TestAnyTLSOwnerChangePublicationBarrier(t *testing.T) {
 	if err := anyTLSEcho(fresh, "B"); err != nil {
 		t.Fatal(err)
 	}
-	waitClosed(t, "B's transfer", func() bool {
+	waitClosed(t, "fresh transfer", func() bool {
 		traffic, _, _ := tracker.GetUserTraffic()
-		return traffic[moved.ID] == [2]int64{1, 1} && traffic[original.ID] == [2]int64{}
+		return traffic[moved.ID] == [2]int64{1, 1} && (regrant || traffic[original.ID] == [2]int64{})
 	})
 	events := capture.snapshot()
 	if len(events) != 2 || events[1].UserID != moved.ID || events[1].UUID != moved.UUID {

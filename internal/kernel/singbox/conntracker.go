@@ -109,6 +109,16 @@ func (u *userStats) aliveIPList() map[string]bool {
 
 // ─── ConnTracker ────────────────────────────────────────────────────────────
 
+// A grant lasts only while the same account continuously owns a UUID.
+// Allocate generations process-wide so a replacement tracker cannot reuse
+// an earlier box's identity, even after an identical remove/add cycle.
+type userGrant struct {
+	id         int
+	generation uint64
+}
+
+var nextGrantGeneration atomic.Uint64
+
 // ConnTracker provides per-user traffic counting, alive IP tracking, device
 // limit gate-keeping, and per-user speed limiting for the sing-box kernel.
 //
@@ -127,7 +137,7 @@ func (u *userStats) aliveIPList() map[string]bool {
 type ConnTracker struct {
 	usersMu sync.RWMutex
 	users   map[int]*userStats       // userID → stats
-	uuidMap map[string]int           // Immutable after publication, shared with AnyTLS authenticators
+	uuidMap map[string]userGrant     // Immutable after publication, shared with AnyTLS authenticators
 	idUUID  map[int]string           // userID → UUID (naive authenticates by user ID)
 	connMap map[string]*trackedEntry // connID → live TCP conn (force-close + idle janitor)
 
@@ -166,7 +176,7 @@ type ConnTracker struct {
 func NewConnTracker(idleTimeout time.Duration) *ConnTracker {
 	return &ConnTracker{
 		users:         make(map[int]*userStats),
-		uuidMap:       make(map[string]int),
+		uuidMap:       make(map[string]userGrant),
 		idUUID:        make(map[int]string),
 		connMap:       make(map[string]*trackedEntry),
 		userConns:     make(map[string]*liveUserConns),
@@ -188,10 +198,10 @@ func (e *trackedEntry) touch() {
 	e.lastSeen.Store(time.Now().UnixNano())
 }
 
-// liveUserConns is the set of live connections authenticated as one UUID.
+// liveUserConns is the set of live connections admitted under one grant.
 type liveUserConns struct {
-	userID int
-	conns  map[string]userConn // connID → conn
+	grant userGrant
+	conns map[string]userConn // connID → conn
 }
 
 // userConn is a tracked connection that can be cut when its user is removed.
@@ -236,9 +246,9 @@ func (t *ConnTracker) RestrictUserMap(next map[string]int) []string {
 	t.usersMu.Lock()
 	kept := make(map[string]int, len(t.uuidMap))
 	var dropped []string
-	for uuid, uid := range t.uuidMap {
-		if next[uuid] == uid {
-			kept[uuid] = uid
+	for uuid, grant := range t.uuidMap {
+		if next[uuid] == grant.id {
+			kept[uuid] = grant.id
 		} else {
 			dropped = append(dropped, uuid)
 		}
@@ -252,7 +262,8 @@ func (t *ConnTracker) RestrictUserMap(next map[string]int) []string {
 // setUserMapLocked installs m and unindexes the connections it revokes; the
 // caller kicks them after releasing usersMu.
 func (t *ConnTracker) setUserMapLocked(m map[string]int) []userConn {
-	t.uuidMap = make(map[string]int, len(m))
+	previous := t.uuidMap
+	t.uuidMap = make(map[string]userGrant, len(m))
 	t.idUUID = make(map[int]string, len(m))
 	for uuid, uid := range m {
 		if uuid == "" || uid <= 0 {
@@ -265,7 +276,11 @@ func (t *ConnTracker) setUserMapLocked(m map[string]int) []userConn {
 		}
 		// The current owner is resolvable everywhere; only slot-based
 		// inbounds keep refusing a UUID that changed owner.
-		t.uuidMap[uuid] = uid
+		grant := previous[uuid]
+		if grant.id != uid {
+			grant = userGrant{id: uid, generation: nextGrantGeneration.Add(1)}
+		}
+		t.uuidMap[uuid] = grant
 		t.idUUID[uid] = uuid
 		if _, ok := t.users[uid]; !ok {
 			t.users[uid] = &userStats{ips: make(map[string]int)}
@@ -276,7 +291,7 @@ func (t *ConnTracker) setUserMapLocked(m map[string]int) []userConn {
 	// background close is still running: each one is kicked exactly once.
 	var revoked []userConn
 	for uuid, set := range t.userConns {
-		if t.uuidMap[uuid] != set.userID {
+		if t.uuidMap[uuid] != set.grant {
 			for _, conn := range set.conns {
 				revoked = append(revoked, conn)
 			}
@@ -305,7 +320,7 @@ func kickAll(conns []userConn) {
 // UUID it stands for and that UUID's current user. Every inbound names users
 // by UUID except naive, whose username is the numeric user ID (buildNaive).
 // Must be called with usersMu held.
-func (t *ConnTracker) resolveUserLocked(ctx context.Context, metadata adapter.InboundContext) (uuid string, uid int, us *userStats) {
+func (t *ConnTracker) resolveUserLocked(ctx context.Context, metadata adapter.InboundContext) (uuid string, grant userGrant, us *userStats) {
 	uuid = metadata.User
 	if metadata.InboundType == "naive" && uuid != "" {
 		if id, err := strconv.Atoi(uuid); err == nil {
@@ -313,24 +328,24 @@ func (t *ConnTracker) resolveUserLocked(ctx context.Context, metadata adapter.In
 		}
 	}
 	if uuid == "" {
-		return "", 0, nil
+		return "", userGrant{}, nil
 	}
-	uid, known := t.uuidMap[uuid]
-	if !known || uid <= 0 {
-		return uuid, 0, nil
+	grant, known := t.uuidMap[uuid]
+	if !known {
+		return uuid, userGrant{}, nil
 	}
 	if metadata.InboundType == "anytls" {
-		if owner, bound := ctx.Value(anyTLSOwnerKey{}).(int); bound && owner != uid {
-			return uuid, 0, nil
+		if authenticated, bound := ctx.Value(anyTLSOwnerKey{}).(userGrant); bound && authenticated != grant {
+			return uuid, userGrant{}, nil
 		}
 	}
 	// HY2 and TUIC bind a live session to a slot whose name is the UUID: a
 	// UUID that moved to another user could hand an old session to the new
 	// owner, so it stays refused there until the next full Start.
-	if (metadata.InboundType == "hysteria2" || metadata.InboundType == "tuic") && t.uuidOwners[uuid] != uid {
-		return uuid, 0, nil
+	if (metadata.InboundType == "hysteria2" || metadata.InboundType == "tuic") && t.uuidOwners[uuid] != grant.id {
+		return uuid, userGrant{}, nil
 	}
-	return uuid, uid, t.users[uid]
+	return uuid, grant, t.users[grant.id]
 }
 
 // authenticatingInbounds are the inbound types that always name the
@@ -354,16 +369,15 @@ func refusesUnknown(metadata adapter.InboundContext, us *userStats) bool {
 }
 
 // registerLocked indexes a live connection under its UUID. It fails when the
-// UUID was removed after RoutedConnection resolved it, so SetUserMap cannot
-// miss a connection that was being set up concurrently.
+// grant changed after resolution, even if the same owner was readmitted.
 // Must be called with usersMu held for writing.
-func (t *ConnTracker) registerLocked(uuid string, uid int, connID string, conn userConn) bool {
-	if t.uuidMap[uuid] != uid {
+func (t *ConnTracker) registerLocked(uuid string, grant userGrant, connID string, conn userConn) bool {
+	if grant.generation == 0 || t.uuidMap[uuid] != grant {
 		return false
 	}
 	set := t.userConns[uuid]
 	if set == nil {
-		set = &liveUserConns{userID: uid, conns: make(map[string]userConn)}
+		set = &liveUserConns{grant: grant, conns: make(map[string]userConn)}
 		t.userConns[uuid] = set
 	}
 	set.conns[connID] = conn
@@ -420,7 +434,8 @@ func (t *ConnTracker) RoutedConnection(
 	sourceIP := metadata.Source.Addr.String()
 
 	t.usersMu.RLock()
-	uuid, uid, us := t.resolveUserLocked(ctx, metadata)
+	uuid, grant, us := t.resolveUserLocked(ctx, metadata)
+	uid := grant.id
 	auditSink, auditNodeID, auditProtocol := t.auditSink, t.auditNodeID, t.auditProtocol
 	t.usersMu.RUnlock()
 
@@ -478,7 +493,7 @@ func (t *ConnTracker) RoutedConnection(
 	}
 	entry.conn = tc
 	t.usersMu.Lock()
-	if us != nil && !t.registerLocked(uuid, uid, connID, tc) {
+	if us != nil && !t.registerLocked(uuid, grant, connID, tc) {
 		t.usersMu.Unlock()
 		tc.kick()
 		return tc
@@ -504,7 +519,8 @@ func (t *ConnTracker) RoutedPacketConnection(
 	sourceIP := metadata.Source.Addr.String()
 
 	t.usersMu.RLock()
-	uuid, uid, us := t.resolveUserLocked(ctx, metadata)
+	uuid, grant, us := t.resolveUserLocked(ctx, metadata)
+	uid := grant.id
 	auditSink, auditNodeID, auditProtocol := t.auditSink, t.auditNodeID, t.auditProtocol
 	t.usersMu.RUnlock()
 
@@ -552,7 +568,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	}
 	if us != nil {
 		t.usersMu.Lock()
-		registered := t.registerLocked(uuid, uid, connID, tc)
+		registered := t.registerLocked(uuid, grant, connID, tc)
 		t.usersMu.Unlock()
 		if !registered {
 			tc.kick()
