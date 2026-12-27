@@ -108,11 +108,13 @@ func sameCacheFile(a, b string) bool {
 	return err == nil && os.SameFile(one, two)
 }
 
-// Only these resources require closing the whole incumbent box. A business
-// listener alone can be detached while its authenticated connections drain.
+// The cache and HTTP services live for the whole box. The business
+// listener can be detached while its authenticated connections drain.
 type boxResources struct {
 	cachePath  string
 	controller netip.AddrPort
+	debug      netip.AddrPort
+	inboundTCP netip.AddrPort
 }
 
 func (r *boxResources) resolve(ctx context.Context, opts option.Options) error {
@@ -126,39 +128,97 @@ func (r *boxResources) resolve(ctx context.Context, opts option.Options) error {
 	if r.cachePath != "" {
 		opts.Experimental.CacheFile.Path = r.cachePath
 	}
-	if opts.Experimental == nil || opts.Experimental.ClashAPI == nil {
+	if opts.Experimental == nil {
 		return nil
 	}
-	api := opts.Experimental.ClashAPI
-	if api.ExternalController == "" {
-		return nil
-	}
-	if !r.controller.IsValid() {
-		addr, err := net.ResolveTCPAddr("tcp", api.ExternalController)
-		if err != nil {
+	if api := opts.Experimental.ClashAPI; api != nil {
+		if err := resolveTCP(&api.ExternalController, &r.controller); err != nil {
 			return fmt.Errorf("resolve Clash controller: %w", err)
+		}
+	}
+	if debug := opts.Experimental.Debug; debug != nil {
+		if err := resolveTCP(&debug.Listen, &r.debug); err != nil {
+			return fmt.Errorf("resolve debug listener: %w", err)
+		}
+	}
+	return nil
+}
+
+// Pin the address we compare, including when a rollback reuses the snapshot.
+func resolveTCP(address *string, saved *netip.AddrPort) error {
+	if *address == "" {
+		return nil
+	}
+	if !saved.IsValid() {
+		addr, err := net.ResolveTCPAddr("tcp", *address)
+		if err != nil {
+			return err
 		}
 		ip := addr.AddrPort().Addr().Unmap()
 		if !ip.IsValid() {
 			ip = netip.IPv6Unspecified()
 		}
-		r.controller = netip.AddrPortFrom(ip, uint16(addr.Port))
+		*saved = netip.AddrPortFrom(ip, uint16(addr.Port))
 	}
-	// Bind the exact address compared above, even if a hostname resolves
-	// differently by the time Start runs or the old box is restored.
-	api.ExternalController = r.controller.String()
+	*address = saved.String()
 	return nil
 }
 
-func (r boxResources) conflicts(other boxResources) bool {
-	if sameCacheFile(r.cachePath, other.cachePath) {
-		return true
+// Inspect the actual listening transport, not which networks clients can
+// proxy through it. Only TCP bindings can collide with an HTTP service.
+func inboundTCPAddress(inb option.Inbound) netip.AddrPort {
+	var transport *option.V2RayTransportOptions
+	switch opts := inb.Options.(type) {
+	case *option.HysteriaInboundOptions, *option.Hysteria2InboundOptions, *option.TUICInboundOptions:
+		return netip.AddrPort{}
+	case *option.MieruInboundOptions:
+		if opts.Transport != "TCP" || len(opts.Users) == 0 {
+			return netip.AddrPort{}
+		}
+	case *option.ShadowsocksInboundOptions:
+		if !slices.Contains(opts.Network.Build(), "tcp") {
+			return netip.AddrPort{}
+		}
+	case *option.NaiveInboundOptions:
+		if !slices.Contains(opts.Network.Build(), "tcp") {
+			return netip.AddrPort{}
+		}
+	case *option.HTTPInboundOptions:
+		versions := opts.Versions()
+		if !slices.Contains(versions, 1) && !slices.Contains(versions, 2) {
+			return netip.AddrPort{}
+		}
+	case *option.VMessInboundOptions:
+		transport = opts.Transport
+	case *option.VLESSInboundOptions:
+		transport = opts.Transport
+	case *option.TrojanInboundOptions:
+		transport = opts.Transport
 	}
-	a, b := r.controller, other.controller
+	listener, ok := inb.Options.(option.ListenOptionsWrapper)
+	if !ok || (transport != nil && transport.Type == "quic") {
+		return netip.AddrPort{}
+	}
+	listen := listener.TakeListenOptions()
+	ip := listen.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1}))
+	return netip.AddrPortFrom(ip.Unmap(), listen.ListenPort)
+}
+
+// Direction matters. If only the incumbent inbound is in the way,
+// detaching it suffices. Its HTTP services require a full handoff.
+func (r boxResources) conflicts(next boxResources) bool {
+	return sameCacheFile(r.cachePath, next.cachePath) || next.usesTCP(r.controller) || next.usesTCP(r.debug)
+}
+
+func (r boxResources) usesTCP(addr netip.AddrPort) bool {
+	return overlapsTCP(addr, r.controller) || overlapsTCP(addr, r.debug) || overlapsTCP(addr, r.inboundTCP)
+}
+
+func overlapsTCP(a, b netip.AddrPort) bool {
 	if a.Port() == 0 || a.Port() != b.Port() {
 		return false
 	}
-	// The Clash server uses tcp4 for 0.0.0.0 and dual-stack tcp for [::].
+	// sing-box uses tcp4 for 0.0.0.0 and dual-stack tcp for [::].
 	x, y := a.Addr(), b.Addr()
 	return x == y || x == netip.IPv6Unspecified() || y == netip.IPv6Unspecified() ||
 		(x.Is4() && y.Is4() && (x.IsUnspecified() || y.IsUnspecified()))
@@ -189,6 +249,7 @@ func (s *SingBox) prepareBox(cfg boxConfig, node *model.NodeSpec, users []model.
 		return nil, fmt.Errorf("parse inbound: %w", err)
 	}
 	opts.Inbounds = []option.Inbound{inb}
+	cfg.resources.inboundTCP = inboundTCPAddress(inb)
 	if err := cfg.resources.resolve(ctx, opts); err != nil {
 		cancel()
 		return nil, err
@@ -265,7 +326,7 @@ func (s *SingBox) restoreBoxLocked() error {
 }
 
 // replaceBoxLocked publishes nothing from the candidate until Start succeeds.
-// A shared bbolt cache or Clash controller requires an exclusive handoff.
+// A shared bbolt cache or conflicting HTTP service requires an exclusive handoff.
 // With independent resources the existing sessions may drain.
 func (s *SingBox) replaceBoxLocked(cfg boxConfig, node *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	next, err := s.prepareBox(cfg, node, users, tls)
@@ -282,7 +343,7 @@ func (s *SingBox) replaceBoxLocked(cfg boxConfig, node *model.NodeSpec, users []
 	oldConfig := s.runningConfig
 	oldClosers := collectUserSessionClosers(oldCtx)
 	shared := oldBox != nil && oldConfig.resources.conflicts(next.config.resources)
-	rebind := oldBox != nil && oldConfig.port == cfg.port
+	rebind := oldBox != nil && (oldConfig.port == cfg.port || next.config.resources.usesTCP(oldConfig.resources.inboundTCP))
 	switch {
 	case shared:
 		err = s.closeCurrentLocked()
@@ -326,7 +387,7 @@ func (s *SingBox) replaceBoxLocked(cfg boxConfig, node *model.NodeSpec, users []
 		}
 		d := &drainingBox{
 			tracker: oldTracker, closers: oldClosers, resources: oldConfig.resources,
-			retire: make(chan struct{}), closed: make(chan struct{}),
+			detached: make(chan struct{}), retire: make(chan struct{}), closed: make(chan struct{}),
 		}
 		s.draining[oldTracker] = d
 		go s.recycleOldBox(d, oldBox, oldCtx, oldCancel)
@@ -365,6 +426,7 @@ type drainingBox struct {
 	tracker   *ConnTracker
 	closers   []adapter.UserSessionCloser
 	resources boxResources
+	detached  chan struct{}
 	retire    chan struct{}
 	closed    chan struct{}
 	closeErr  error
@@ -374,7 +436,12 @@ type drainingBox struct {
 // alone owns Close. It signals completion before taking s.mu to unregister.
 func (s *SingBox) releaseDrainingResourcesLocked(resources boxResources) error {
 	for tracker, d := range s.draining {
-		if !resources.conflicts(d.resources) {
+		if !d.resources.conflicts(resources) {
+			// A rapid second switch may beat the recycler to im.Close.
+			// Wait only for the socket, not the remaining connections.
+			if resources.usesTCP(d.resources.inboundTCP) {
+				<-d.detached
+			}
 			continue
 		}
 		close(d.retire)
@@ -391,6 +458,7 @@ func (s *SingBox) recycleOldBox(d *drainingBox, oldBox *box.Box, oldCtx context.
 	if im := service.FromContext[adapter.InboundManager](oldCtx); im != nil {
 		_ = im.Close()
 	}
+	close(d.detached)
 	deadline := time.Now().Add(drainTimeout)
 drain:
 	for d.tracker.ActiveCount() > 0 && time.Now().Before(deadline) {

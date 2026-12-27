@@ -46,6 +46,8 @@ type Service struct {
 
 	lastConfig *model.NodeSpec  // latest validated desired config, retained for retries
 	lastUsers  []model.UserSpec // full desired list, including credentials held for a config retry
+	// A validated config can fail even with no old listener or new identity.
+	configRetryPending bool
 	// deferredUsers contains only new identities from a failed config+users
 	// batch. Independent grants can still reach the old listener.
 	deferredUsers []model.UserSpec
@@ -403,6 +405,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	)
 
 	if len(bootstrap.Users) == 0 {
+		s.configRetryPending = false
 		s.lastConfigHash = computeConfigHash(bootstrap.Config)
 		nlog.Core().Warn("no users, kernel will not start until users are available")
 		s.markMailboxReadyAndDrain(ctx)
@@ -411,6 +414,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 
 	s.applyRemoteOverrides(ctx, bootstrap.Config)
 	if !s.startKernel(bootstrap.Config, bootstrap.Users) {
+		s.configRetryPending = true
 		return fmt.Errorf("start kernel")
 	}
 	s.markMailboxReadyAndDrain(ctx)
@@ -1174,6 +1178,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 func (s *Service) recordAppliedConfig(nc *model.NodeSpec, users []model.UserSpec) {
 	s.appliedState.Config = nc
 	s.appliedState.Users = users
+	s.configRetryPending = false
 	s.deferredUsers = nil
 	s.lastConfigHash = computeConfigHash(nc)
 }
@@ -1223,7 +1228,12 @@ func (s *Service) ensureRunning() bool {
 // Called from WS sync.users and REST polling.
 func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
 	prevUsers, prevHash := s.prepareUserState(users)
-	pending := len(s.deferredUsers) > 0
+	pending := s.configRetryPending
+	if pending && len(users) == 0 {
+		// The pending config now has a valid stopped target.
+		s.applyChanges(ctx, true, true)
+		return
+	}
 	if !s.kernel.IsRunning() {
 		if s.lastConfig != nil && len(users) > 0 && !s.ensureRunning() && !pending {
 			s.restoreUserState(prevUsers, prevHash)
@@ -1233,7 +1243,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 
 	allowed := s.lastUsers
 	var held []model.UserSpec
-	if pending {
+	if len(s.deferredUsers) > 0 {
 		held, allowed = partitionCredentials(users, s.deferredUsers)
 	}
 	added, removed, err := s.kernel.UpdateUsers(allowed)
@@ -1280,7 +1290,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		// update: UpdateUsers swaps the old uuid for the new one in a single
 		// diff and restarts the kernel if that fails. Removing the old uuid
 		// first could empty and stop a one-user kernel before the add.
-		if len(s.deferredUsers) > 0 || !s.kernel.IsRunning() || changesUUID(s.lastUsers, deltaUsers) {
+		if s.configRetryPending || !s.kernel.IsRunning() || changesUUID(s.lastUsers, deltaUsers) {
 			s.applyUserUpdate(ctx, merged, "")
 			return
 		}
@@ -1307,7 +1317,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		}
 		filtered := subtractUsers(s.lastUsers, deltaUsers)
 
-		if len(s.deferredUsers) > 0 {
+		if s.configRetryPending {
 			s.applyUserUpdate(ctx, filtered, "")
 			return
 		}
@@ -1434,6 +1444,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 			}
 			s.kernel.Stop()
 			s.appliedState.Users = nil
+			s.configRetryPending = false
 			s.deferredUsers = nil
 			// The desired stopped state is reconciled. The first future
 			// users start the kernel with the staged configuration.
@@ -1471,7 +1482,11 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 			return
 		}
 	}
-	s.startKernel(s.lastConfig, s.lastUsers)
+	// Only config application enters this state. A user-only startup
+	// failure still rolls back the tentative user list and its limiters.
+	if !s.startKernel(s.lastConfig, s.lastUsers) {
+		s.configRetryPending = true
+	}
 }
 
 func (s *Service) trackAndEnforce(ctx context.Context) {

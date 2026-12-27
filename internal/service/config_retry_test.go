@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -438,5 +439,129 @@ func TestBatchedConfigRetryFailedRevocation(t *testing.T) {
 				t.Fatalf("recovered with stale users: applied=%v desired=%v", s.appliedState.Users, s.lastUsers)
 			}
 		})
+	}
+}
+
+// A failed config can be pending even when there was no old listener and
+// therefore no credential to withhold from it. A config-only retry must use
+// the revocation received while the new port was still busy.
+func TestStoppedConfigRetryMailboxRevocation(t *testing.T) {
+	for _, update := range []string{"full", "delta"} {
+		t.Run(update, func(t *testing.T) {
+			ctx := t.Context()
+			capture := newRetryProbe(t)
+			s := New(&config.Config{Kernel: config.KernelConfig{
+				Type: "singbox", LogLevel: "none", AuditSink: capture,
+				CustomRoute: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}},
+			}})
+			s.wireKernelCallbacks()
+			t.Cleanup(s.kernel.Stop)
+			busy := retryListen(t, "[::]:0")
+			q := busy.Addr().(*net.TCPAddr).Port
+			next := &model.NodeSpec{Protocol: "http", NodeID: 9, ServerPort: q}
+			a := model.UserSpec{ID: 1, UUID: "00000000-0000-4000-8000-000000000001", SpeedLimit: 8}
+			b := model.UserSpec{ID: 2, UUID: "00000000-0000-4000-8000-000000000002", SpeedLimit: 4}
+			m := controlplane.NewNodeMailbox()
+			s.machineMailbox = m
+			s.lastConfig = &model.NodeSpec{Protocol: "http", NodeID: 9, ServerPort: 8080}
+			s.lastConfigHash = computeConfigHash(s.lastConfig)
+			s.updateUserState([]model.UserSpec{})
+			s.markMailboxReadyAndDrain(ctx)
+			configEvent := controlplane.Event{Type: controlplane.EventSyncConfig, Config: next}
+			m.Apply(configEvent)
+			m.Apply(controlplane.Event{Type: controlplane.EventSyncUsers, Users: []model.UserSpec{a, b}})
+			s.drainMachineMailbox(ctx)
+			if !s.configRetryPending || s.kernel.IsRunning() || s.lastConfig.ServerPort != q || s.lastConfigHash != "" || len(s.deferredUsers) != 0 ||
+				len(s.lastUsers) != 2 || s.speedTracker.GetLimiter(b.UUID) == nil {
+				t.Fatal("expected the initial batch to be pending without an old listener")
+			}
+			want := []model.UserSpec{a}
+			if update == "full" {
+				m.Apply(controlplane.Event{Type: controlplane.EventSyncUsers, Users: want})
+			} else {
+				m.Apply(controlplane.Event{Type: controlplane.EventSyncUserDelta, DeltaAction: "remove", DeltaUsers: []model.UserSpec{b}})
+			}
+			s.drainMachineMailbox(ctx)
+			if !s.configRetryPending || s.kernel.IsRunning() || !slices.Equal(s.lastUsers, want) || s.lastUserHash != computeUserHash(want) ||
+				s.speedTracker.GetLimiter(a.UUID) == nil || s.speedTracker.GetLimiter(b.UUID) != nil {
+				t.Errorf("failed retry lost the revocation: desired=%v hash=%s", s.lastUsers, s.lastUserHash)
+			}
+			busy.Close()
+			m.Apply(configEvent)
+			s.drainMachineMailbox(ctx)
+			if s.configRetryPending || !s.kernel.IsRunning() || s.lastConfigHash != computeConfigHash(next) || !slices.Equal(s.appliedState.Users, want) {
+				t.Errorf("config-only retry applied stale users: %v", s.appliedState.Users)
+			}
+			capture.check(t, s, q, a, true)
+			capture.check(t, s, q, b, false)
+		})
+	}
+}
+
+type failedRevocationKernel struct{ *fakeKernel }
+
+func (k failedRevocationKernel) RemoveUsers([]model.UserSpec) (int, error) {
+	return 0, k.updateErr
+}
+
+func TestConfigRetryFailedRevocationWithoutDeferredUsers(t *testing.T) {
+	for _, source := range []string{"batch", "delta"} {
+		t.Run(source, func(t *testing.T) {
+			ctx := t.Context()
+			s, k, _ := configRetryService()
+			s.kernel = failedRevocationKernel{k}
+			a := s.lastUsers[0]
+			a.SpeedLimit = 8
+			b := model.UserSpec{ID: 2, UUID: "22222222-2222-2222-2222-222222222222", SpeedLimit: 4}
+			s.updateUserState([]model.UserSpec{a, b})
+			s.appliedState.Users = s.lastUsers
+			k.updateErr = errors.New("cannot revoke")
+			next := &model.NodeSpec{Protocol: "vless", ServerPort: 9443}
+			event := controlplane.Event{Type: controlplane.EventSyncConfig, Config: next}
+			if source == "batch" {
+				users := []model.UserSpec{a}
+				s.applyPullResult(ctx, pullResult{config: next, configHash: computeConfigHash(next), users: users, userHash: computeUserHash(users)})
+			} else {
+				s.handleWSEvent(ctx, event)
+				s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUserDelta, DeltaAction: "remove", DeltaUsers: []model.UserSpec{b}})
+			}
+			if !s.configRetryPending || k.running || len(s.deferredUsers) != 0 || len(s.appliedState.Users) != 0 || !slices.Equal(s.lastUsers, []model.UserSpec{a}) {
+				t.Fatalf("failed revocation: running=%v applied=%v desired=%v", k.running, s.appliedState.Users, s.lastUsers)
+			}
+			reset := model.UserSpec{ID: a.ID, UUID: "33333333-3333-3333-3333-333333333333", SpeedLimit: 16}
+			want := []model.UserSpec{reset}
+			s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUserDelta, DeltaAction: "add", DeltaUsers: want})
+			if !slices.Equal(s.lastUsers, want) || s.lastUserHash != computeUserHash(want) || s.speedTracker.GetLimiter(reset.UUID) == nil ||
+				s.speedTracker.GetLimiter(a.UUID) != nil || s.speedTracker.GetLimiter(b.UUID) != nil {
+				t.Errorf("failed restart rolled back the reset: %v", s.lastUsers)
+			}
+			k.startErr, k.updateErr = nil, nil
+			s.handleWSEvent(ctx, event)
+			if s.configRetryPending || !k.running || s.appliedState.Config != next || !slices.Equal(s.appliedState.Users, want) {
+				t.Fatalf("recovered with stale credentials: %v", s.appliedState.Users)
+			}
+		})
+	}
+}
+
+func TestConfigRetryClearedOnEmptyTarget(t *testing.T) {
+	s, k, _ := configRetryService()
+	ctx := t.Context()
+	next := &model.NodeSpec{Protocol: "vless", ServerPort: 9443}
+	s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, Config: next})
+	if !s.configRetryPending || s.lastConfigHash != "" || !k.running || len(s.deferredUsers) != 0 {
+		t.Fatal("config-only failure should leave the old listener running without deferred users")
+	}
+	s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUsers, Users: []model.UserSpec{}})
+	if s.configRetryPending || k.running || s.lastConfigHash != computeConfigHash(next) || len(s.appliedState.Users) > 0 {
+		t.Fatal("zero users should reconcile the stopped target")
+	}
+	// Once stopped, ordinary first-user failures must roll back every time.
+	event := controlplane.Event{Type: controlplane.EventSyncUsers, Users: []model.UserSpec{{ID: 1, UUID: "user", SpeedLimit: 8}}}
+	for range 2 {
+		s.handleWSEvent(ctx, event)
+		if s.configRetryPending || len(s.lastUsers) > 0 || s.lastUserHash != computeUserHash(nil) || s.speedTracker.GetLimiter("user") != nil {
+			t.Fatal("ordinary failed startup retained uncommitted users")
+		}
 	}
 }
