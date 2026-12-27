@@ -276,12 +276,12 @@ require (
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
 
-replace github.com/sagernet/sing-box => github.com/laoxiechuzheng/sing-box v1.15.0-beta.6-laoxie.1
+replace github.com/sagernet/sing-box => github.com/laoxiechuzheng/sing-box v1.15.0-beta.6-laoxie.2
 
 // The main module must also pin the two transports used by the sing-box fork.
-replace github.com/sagernet/sing-anytls => github.com/laoxiechuzheng/sing-anytls v0.0.1-laoxie.1
+replace github.com/sagernet/sing-anytls => github.com/laoxiechuzheng/sing-anytls v0.0.1-laoxie.2
 
-replace github.com/sagernet/sing-quic => github.com/laoxiechuzheng/sing-quic v0.7.2-laoxie.1
+replace github.com/sagernet/sing-quic => github.com/laoxiechuzheng/sing-quic v0.7.2-laoxie.2
 
 replace github.com/xtls/xray-core => github.com/laoxiechuzheng/Xray-core v1.261109.0-laoxie.1
 

@@ -78,7 +78,6 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		}
 	}
 
-	mergeCustomSingbox(cfg, kcfg)
 	return cfg
 }
 
@@ -356,12 +355,7 @@ func copyStrings(src []string) []string {
 	return out
 }
 
-func mergeCustomSingbox(cfg M, kcfg config.KernelConfig) {
-	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
-	if err != nil {
-		nlog.Core().Error("failed to load custom sing-box config", "error", err)
-		return
-	}
+func mergeCustomSingbox(cfg M, custom M) {
 	if custom == nil {
 		return
 	}

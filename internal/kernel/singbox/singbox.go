@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -46,6 +48,9 @@ type SingBox struct {
 	users      []model.UserSpec
 	nodeConfig *model.NodeSpec
 	tls        kernel.TLSCert
+	// Digest of the configuration owned by the running box, including the
+	// custom file as actually loaded (the path can stay the same).
+	staticConfig [sha256.Size]byte
 
 	// The pinned HY2 inbound authenticates QUIC sessions by array index. Keep
 	// these slots stable until a full inbound reconstruction or restart.
@@ -118,12 +123,28 @@ func (s *SingBox) Protocols() []string {
 	}
 }
 
+// Read the custom file once so the restart decision and the configuration
+// handed to sing-box always describe the same revision.
+func (s *SingBox) marshalConfig(node *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) ([]byte, [sha256.Size]byte, error) {
+	custom, err := kernel.LoadCustomConfig(s.cfg.CustomConfig)
+	if err != nil {
+		return nil, [sha256.Size]byte{}, err
+	}
+	cfg := buildConfig(s.cfg, node, users, tls)
+	mergeCustomSingbox(cfg, custom)
+	static, err := json.Marshal([]any{s.cfg.CustomConfig, custom, cfg["outbounds"], cfg["experimental"]})
+	if err != nil {
+		return nil, [sha256.Size]byte{}, err
+	}
+	data, err := json.Marshal(cfg)
+	return data, sha256.Sum256(static), err
+}
+
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
-	data, err := json.Marshal(cfgMap)
+	data, static, err := s.marshalConfig(nodeConfig, users, tls)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
@@ -145,6 +166,11 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	oldCtx := s.ctx
 	oldTracker := s.connTracker
 
+	tracker := NewConnTracker(idleTimeoutFromConfig(s.cfg))
+	tracker.SetUserMap(buildUserMap(users))
+	ctx = service.ContextWith[adapter.InboundRegistry](ctx, anyTLSOwnerRegistry{
+		InboundRegistry: service.FromContext[adapter.InboundRegistry](ctx), tracker: tracker,
+	})
 	instance, err := box.New(box.Options{
 		Context: ctx,
 		Options: opts,
@@ -154,8 +180,6 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 		return fmt.Errorf("create sing-box instance: %w", err)
 	}
 
-	tracker := NewConnTracker(idleTimeoutFromConfig(s.cfg))
-	tracker.SetUserMap(buildUserMap(users))
 	tracker.SetAuditSink(s.cfg.AuditSink, nodeConfig.NodeID, inboundProtocol(nodeConfig))
 	if s.speedLimitFunc != nil {
 		tracker.SetSpeedLimitFunc(s.speedLimitFunc)
@@ -171,9 +195,37 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	}
 	router.AppendTracker(tracker)
 
-	if err := instance.Start(); err != nil {
+	// Service falls back to Start directly after a failed Reload. Prepare
+	// the replacement first, then release a conflicting listener. Keep its
+	// authenticated parents reachable for the whole drain.
+	oldClosers := collectUserSessionClosers(oldCtx)
+	rebind := oldBox != nil && s.nodeConfig != nil && s.nodeConfig.ServerPort == nodeConfig.ServerPort
+	if rebind {
+		for _, existing := range oldBox.Inbound().Inbounds() {
+			if err = oldBox.Inbound().Remove(existing.Tag()); err != nil {
+				err = fmt.Errorf("release old inbound %s: %w", existing.Tag(), err)
+				break
+			}
+		}
+	}
+	if err == nil {
+		err = instance.Start()
+	}
+	if err != nil {
 		instance.Close()
 		cancel()
+		if rebind {
+			// A restored listener has a new authenticator. The old one will
+			// no longer be in either manager, so leave no parents behind.
+			for _, closer := range oldClosers {
+				if old, ok := closer.(adapter.UpdatableInbound[option.AnyTLSUser]); ok {
+					_ = old.UpdateUsers(nil)
+				}
+			}
+			if restoreErr := s.reloadInboundsLocked(s.users); restoreErr != nil {
+				return fmt.Errorf("start sing-box: %w, restore listener: %w", err, restoreErr)
+			}
+		}
 		return fmt.Errorf("start sing-box: %w", err)
 	}
 
@@ -181,8 +233,9 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.box = instance
 	s.ctx = ctx
 	s.cancel = cancel
-	s.users = users
+	s.users = slices.Clone(users)
 	s.nodeConfig = nodeConfig
+	s.staticConfig = static
 	s.tls = tls
 	s.connTracker = tracker
 	s.hysteria2Users = nil
@@ -205,8 +258,6 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	// in s.draining until recycled so later revokes reach it as well.
 	if oldBox != nil {
 		if oldTracker != nil {
-			// recycleOldBox closes the manager and clears its inbound list.
-			oldClosers := collectUserSessionClosers(oldCtx)
 			if s.draining == nil {
 				s.draining = make(map[*ConnTracker]*drainingBox)
 			}
@@ -283,10 +334,15 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("not running")
 	}
 
-	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
-	data, err := json.Marshal(cfgMap)
+	// A failed reload must not retain removed credentials or grant any new
+	// ones. Only publish the intersection until the route update succeeds.
+	s.restrictUsersLocked(users)
+	data, static, err := s.marshalConfig(nodeConfig, users, tls)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
+	}
+	if s.staticConfig != static {
+		return fmt.Errorf("outbounds or static sing-box configuration changed: restart required")
 	}
 
 	opts, err := singJSON.UnmarshalExtendedContext[option.Options](s.ctx, data)
@@ -306,10 +362,9 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 
 	// Update routing rules
 	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
-		nlog.Core().Debug("routing reload failed", "error", err)
-	} else {
-		nlog.Core().Debug("sing-box routing reloaded")
+		return fmt.Errorf("update rules: %w", err)
 	}
+	nlog.Core().Debug("sing-box routing reloaded")
 
 	// Configuration hash check for inbound reconstruction
 	tlsChanged := !bytes.Equal(s.tls.CertPEM, tls.CertPEM) || !bytes.Equal(s.tls.KeyPEM, tls.KeyPEM)
@@ -334,7 +389,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	}
 
 	nlog.Core().Debug("sing-box reloaded", "users", len(users))
-	s.users = users
+	s.users = slices.Clone(users)
 	s.nodeConfig = nodeConfig
 	s.tls = tls
 	return nil
@@ -519,34 +574,49 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 		if s.connTracker != nil {
 			s.connTracker.SetAuditSink(s.cfg.AuditSink, s.nodeConfig.NodeID, inboundProtocol(s.nodeConfig))
 		}
-		s.users = users
+		s.users = slices.Clone(users)
 		return 0, 0, nil
 	}
 
 	if err = s.reloadInboundsLocked(users); err != nil {
 		return 0, 0, err
 	}
-	s.users = users
+	s.users = slices.Clone(users)
 	return
+}
+
+// restrictUsersLocked commits only revocations. Record the smaller list so
+// retries, including AddUsers with the same ID, cannot skip reauthentication.
+func (s *SingBox) restrictUsersLocked(users []model.UserSpec) {
+	next := buildUserMap(users)
+	kept := make([]model.UserSpec, 0, len(s.users))
+	for _, user := range s.users {
+		if next[user.UUID] == user.ID {
+			kept = append(kept, user)
+		}
+	}
+	if len(kept) < len(s.users) {
+		s.publishUserMapLocked(kept)
+		s.users = kept
+	}
 }
 
 // publishUserMapLocked hands the user map to the current tracker and narrows
 // the draining ones to it. Must be called with s.mu held.
 func (s *SingBox) publishUserMapLocked(users []model.UserSpec) {
 	m := buildUserMap(users)
-	// AnyTLS uses the UUID as both name and password. Moving that UUID to
-	// another panel account leaves its credential pair unchanged, so the
-	// inbound cannot infer that the previous owner's sessions must end.
+	// Block authentication as well as retiring parents BEFORE publishing a
+	// new owner. Only UpdateUsers on the final inbound may re-enable a UUID.
 	if s.nodeConfig != nil && inboundProtocol(s.nodeConfig) == "anytls" {
-		var moved []string
+		var revoked []string
 		for _, old := range s.users {
-			if uid, ok := m[old.UUID]; ok && uid != old.ID {
-				moved = append(moved, old.UUID)
+			if m[old.UUID] != old.ID {
+				revoked = append(revoked, old.UUID)
 			}
 		}
-		if len(moved) > 0 {
+		if len(revoked) > 0 {
 			for _, closer := range collectUserSessionClosers(s.ctx) {
-				closer.CloseUserSessions(moved...)
+				closer.RevokeUsers(revoked...)
 			}
 		}
 	}
@@ -564,7 +634,7 @@ func (s *SingBox) restrictDrainingLocked(m map[string]int) {
 	for _, d := range s.draining {
 		if dropped := d.tracker.RestrictUserMap(m); len(dropped) > 0 {
 			for _, closer := range d.closers {
-				closer.CloseUserSessions(dropped...)
+				closer.RevokeUsers(dropped...)
 			}
 		}
 	}
@@ -573,13 +643,13 @@ func (s *SingBox) restrictDrainingLocked(m map[string]int) {
 // reloadInboundsLocked hot-swaps inbound users using UpdatableInbound.
 // Must be called with s.mu held.
 func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
-	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls)
-	data, err := json.Marshal(cfgMap)
+	// User-only updates never apply pending file, route or outbound changes.
+	data, err := json.Marshal(buildInbound(s.nodeConfig, users, s.tls, s.cfg))
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	opts, err := singJSON.UnmarshalExtendedContext[option.Options](s.ctx, data)
+	inb, err := singJSON.UnmarshalExtendedContext[option.Inbound](s.ctx, data)
 	if err != nil {
 		return fmt.Errorf("parse options: %w", err)
 	}
@@ -603,7 +673,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 		s.connTracker.SetAuditSink(s.cfg.AuditSink, s.nodeConfig.NodeID, inboundProtocol(s.nodeConfig))
 	}
 
-	if err := s.applyInboundsLocked(im, router, opts.Inbounds, users, false); err != nil {
+	if err := s.applyInboundsLocked(im, router, []option.Inbound{inb}, users, false); err != nil {
 		return err
 	}
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))

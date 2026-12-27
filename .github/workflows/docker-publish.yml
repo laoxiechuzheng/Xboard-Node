@@ -54,11 +54,14 @@ jobs:
           rm -f xboard-node-linux-amd64 xbctl-linux-amd64
           go test -mod=readonly -race -count=1 -tags "with_quic http2legacy" \
             github.com/sagernet/sing-anytls \
+            github.com/sagernet/sing-quic/hysteria \
             github.com/sagernet/sing-quic/hysteria2 \
             github.com/sagernet/sing-quic/tuic \
             github.com/sagernet/sing-box/protocol/anytls \
             github.com/sagernet/sing-box/common/tls \
             github.com/sagernet/sing-box/adapter/inbound \
+            github.com/sagernet/sing-box/route \
+            github.com/sagernet/sing-box/protocol/mieru \
             github.com/xtls/reality \
             github.com/xtls/xray-core/features/bandwidth \
             github.com/xtls/xray-core/app/dispatcher \

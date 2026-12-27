@@ -127,7 +127,7 @@ func (u *userStats) aliveIPList() map[string]bool {
 type ConnTracker struct {
 	usersMu sync.RWMutex
 	users   map[int]*userStats       // userID → stats
-	uuidMap map[string]int           // UUID → userID (for lookup in RoutedConnection)
+	uuidMap map[string]int           // Immutable after publication, shared with AnyTLS authenticators
 	idUUID  map[int]string           // userID → UUID (naive authenticates by user ID)
 	connMap map[string]*trackedEntry // connID → live TCP conn (force-close + idle janitor)
 
@@ -305,7 +305,7 @@ func kickAll(conns []userConn) {
 // UUID it stands for and that UUID's current user. Every inbound names users
 // by UUID except naive, whose username is the numeric user ID (buildNaive).
 // Must be called with usersMu held.
-func (t *ConnTracker) resolveUserLocked(metadata adapter.InboundContext) (uuid string, uid int, us *userStats) {
+func (t *ConnTracker) resolveUserLocked(ctx context.Context, metadata adapter.InboundContext) (uuid string, uid int, us *userStats) {
 	uuid = metadata.User
 	if metadata.InboundType == "naive" && uuid != "" {
 		if id, err := strconv.Atoi(uuid); err == nil {
@@ -318,6 +318,11 @@ func (t *ConnTracker) resolveUserLocked(metadata adapter.InboundContext) (uuid s
 	uid, known := t.uuidMap[uuid]
 	if !known || uid <= 0 {
 		return uuid, 0, nil
+	}
+	if metadata.InboundType == "anytls" {
+		if owner, bound := ctx.Value(anyTLSOwnerKey{}).(int); bound && owner != uid {
+			return uuid, 0, nil
+		}
 	}
 	// HY2 and TUIC bind a live session to a slot whose name is the UUID: a
 	// UUID that moved to another user could hand an old session to the new
@@ -415,7 +420,7 @@ func (t *ConnTracker) RoutedConnection(
 	sourceIP := metadata.Source.Addr.String()
 
 	t.usersMu.RLock()
-	uuid, uid, us := t.resolveUserLocked(metadata)
+	uuid, uid, us := t.resolveUserLocked(ctx, metadata)
 	auditSink, auditNodeID, auditProtocol := t.auditSink, t.auditNodeID, t.auditProtocol
 	t.usersMu.RUnlock()
 
@@ -442,10 +447,6 @@ func (t *ConnTracker) RoutedConnection(
 			}
 		}
 	}
-	if auditSink != nil && uid > 0 {
-		auditSink.Record(audit.Event{UserID: uid, UUID: uuid, NodeID: auditNodeID, Core: "singbox", Protocol: auditProtocol, Network: "tcp", SourceIP: sourceIP, Target: metadata.Destination.String()})
-	}
-
 	// Register connection
 	if us != nil {
 		us.addConn(sourceIP)
@@ -484,6 +485,11 @@ func (t *ConnTracker) RoutedConnection(
 	}
 	t.connMap[connID] = entry
 	t.usersMu.Unlock()
+	// An owner change can invalidate a stream between resolution and
+	// registration. Only audit the streams that actually passed both checks.
+	if auditSink != nil && uid > 0 {
+		auditSink.Record(audit.Event{UserID: uid, UUID: uuid, NodeID: auditNodeID, Core: "singbox", Protocol: auditProtocol, Network: "tcp", SourceIP: sourceIP, Target: metadata.Destination.String()})
+	}
 	return tc
 }
 
@@ -498,7 +504,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	sourceIP := metadata.Source.Addr.String()
 
 	t.usersMu.RLock()
-	uuid, uid, us := t.resolveUserLocked(metadata)
+	uuid, uid, us := t.resolveUserLocked(ctx, metadata)
 	auditSink, auditNodeID, auditProtocol := t.auditSink, t.auditNodeID, t.auditProtocol
 	t.usersMu.RUnlock()
 
@@ -522,10 +528,6 @@ func (t *ConnTracker) RoutedPacketConnection(
 			}
 		}
 	}
-	if auditSink != nil && uid > 0 {
-		auditSink.Record(audit.Event{UserID: uid, UUID: uuid, NodeID: auditNodeID, Core: "singbox", Protocol: auditProtocol, Network: "udp", SourceIP: sourceIP, Target: metadata.Destination.String()})
-	}
-
 	if us != nil {
 		us.addConn(sourceIP)
 	}
@@ -554,7 +556,11 @@ func (t *ConnTracker) RoutedPacketConnection(
 		t.usersMu.Unlock()
 		if !registered {
 			tc.kick()
+			return tc
 		}
+	}
+	if auditSink != nil && uid > 0 {
+		auditSink.Record(audit.Event{UserID: uid, UUID: uuid, NodeID: auditNodeID, Core: "singbox", Protocol: auditProtocol, Network: "udp", SourceIP: sourceIP, Target: metadata.Destination.String()})
 	}
 	return tc
 }

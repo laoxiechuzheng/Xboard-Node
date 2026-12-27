@@ -1,0 +1,139 @@
+package singbox
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	N "github.com/sagernet/sing/common/network"
+)
+
+// RevokeUsers retires parents synchronously, but transport Close is async.
+// A stream already queued for routing can reach the tracker after a UUID
+// changes hands. Bind the panel ID at authentication, restore the public
+// UUID before rule matching, and check that ID again in the tracker.
+type anyTLSOwnerRegistry struct {
+	adapter.InboundRegistry
+	tracker *ConnTracker
+}
+
+func (r anyTLSOwnerRegistry) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag, kind string, options any) (adapter.Inbound, error) {
+	if kind != "anytls" {
+		return r.InboundRegistry.Create(ctx, router, logger, tag, kind, options)
+	}
+	original, ok := options.(*option.AnyTLSInboundOptions)
+	if !ok || original == nil {
+		return nil, fmt.Errorf("invalid AnyTLS options: %T", options)
+	}
+	opts := *original
+	in := &ownedAnyTLS{tracker: r.tracker}
+	opts.Users = in.bind(opts.Users)
+	raw, err := r.InboundRegistry.Create(ctx, anyTLSOwnerRouter{router}, logger, tag, kind, &opts)
+	if err != nil {
+		return nil, err
+	}
+	in.anyTLSInboundAPI, ok = raw.(anyTLSInboundAPI)
+	if !ok {
+		return nil, fmt.Errorf("unsupported AnyTLS inbound: %T", raw)
+	}
+	return in, nil
+}
+
+type anyTLSInboundAPI interface {
+	adapter.TCPInjectableInbound
+	adapter.UpdatableInbound[option.AnyTLSUser]
+	adapter.UserSessionCloser
+}
+
+type ownedAnyTLS struct {
+	anyTLSInboundAPI
+	tracker *ConnTracker
+	mu      sync.Mutex
+	owners  map[string]int
+}
+
+func anyTLSAuthName(uuid string, id int) string {
+	return strconv.Itoa(id) + ":" + uuid
+}
+
+func (in *ownedAnyTLS) bind(users []option.AnyTLSUser) []option.AnyTLSUser {
+	// SetUserMap replaces the whole map. Keep this immutable snapshot for
+	// translating UUIDs even after a draining tracker has dropped them.
+	in.tracker.usersMu.RLock()
+	in.owners = in.tracker.uuidMap
+	in.tracker.usersMu.RUnlock()
+	bound := make([]option.AnyTLSUser, 0, len(users))
+	for _, user := range users {
+		if uid, ok := in.owners[user.Name]; ok {
+			user.Name = anyTLSAuthName(user.Name, uid)
+			bound = append(bound, user)
+		}
+	}
+	return bound
+}
+
+func (in *ownedAnyTLS) UpdateUsers(users []option.AnyTLSUser) error {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.anyTLSInboundAPI.UpdateUsers(in.bind(users))
+}
+
+// The controller always addresses the inbound by plain UUID.
+func (in *ownedAnyTLS) resolve(users []string) []string {
+	names := make([]string, 0, len(users))
+	for _, uuid := range users {
+		if uid, ok := in.owners[uuid]; ok {
+			names = append(names, anyTLSAuthName(uuid, uid))
+		}
+	}
+	return names
+}
+
+func (in *ownedAnyTLS) RevokeUsers(users ...string) int {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.anyTLSInboundAPI.RevokeUsers(in.resolve(users)...)
+}
+
+func (in *ownedAnyTLS) CloseUserSessions(users ...string) int {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.anyTLSInboundAPI.CloseUserSessions(in.resolve(users)...)
+}
+
+type anyTLSOwnerRouter struct{ adapter.Router }
+type anyTLSOwnerKey struct{}
+
+func withAnyTLSOwner(ctx context.Context, metadata *adapter.InboundContext) context.Context {
+	rawID, uuid, found := strings.Cut(metadata.User, ":")
+	id, err := strconv.Atoi(rawID)
+	if !found || err != nil || id <= 0 || uuid == "" {
+		return nil
+	}
+	metadata.User = uuid
+	return context.WithValue(ctx, anyTLSOwnerKey{}, id)
+}
+
+func (r anyTLSOwnerRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx = withAnyTLSOwner(ctx, &metadata)
+	if ctx == nil {
+		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
+		return
+	}
+	r.Router.RouteConnectionEx(ctx, conn, metadata, onClose)
+}
+
+func (r anyTLSOwnerRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx = withAnyTLSOwner(ctx, &metadata)
+	if ctx == nil {
+		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
+		return
+	}
+	r.Router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
+}

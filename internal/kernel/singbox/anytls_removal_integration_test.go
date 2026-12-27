@@ -21,6 +21,7 @@ import (
 	coreTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
 	singM "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/uot"
 	"github.com/sagernet/sing/service"
@@ -29,14 +30,19 @@ import (
 // peerClosedConn records when the server closes the client's TCP connection.
 type peerClosedConn struct {
 	net.Conn
-	once   sync.Once
-	closed chan struct{}
+	once    sync.Once
+	closed  chan struct{}
+	readErr error // first TLS read failure, published by closing closed
+	readAt  time.Time
 }
 
 func (c *peerClosedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if err != nil {
-		c.once.Do(func() { close(c.closed) })
+		c.once.Do(func() {
+			c.readErr, c.readAt = err, time.Now()
+			close(c.closed)
+		})
 	}
 	return n, err
 }
@@ -155,27 +161,48 @@ func newAnyTLSEchoServer(t *testing.T) net.Addr {
 	return echo.Addr()
 }
 
-// DialContext may return before the server checks the password. Demand an
-// actual refusal, including a peer close and zero echoed bytes.
-func requireAnyTLSRejected(t *testing.T, port int, password string, target net.Addr) {
+// DialContext can return before authentication. Probe a dedicated target so
+// traffic on a kept user's connection cannot obscure a leaked request.
+func requireAnyTLSRejected(t *testing.T, port int, password string) {
 	t.Helper()
+	const timeout = 3 * time.Second
+	target := newRecordingEchoServer(t)
 	client := newAnyTLSRemovalClient(t, port, password)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	start := time.Now()
+	ctx, cancel := context.WithDeadline(t.Context(), start.Add(timeout))
 	defer cancel()
-	stream, err := client.client.DialContext(ctx, singM.SocksaddrFromNet(target))
+	stream, err := client.client.DialContext(ctx, singM.SocksaddrFromNet(target.addr))
 	if err == nil {
 		defer stream.Close()
-		stream.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		stream.SetDeadline(start.Add(timeout))
 		if _, err = stream.Write([]byte("stale")); err == nil {
-			if err := anyTLSCut(stream); err != nil {
-				t.Fatalf("revoked credential: %v", err)
+			var n int
+			n, err = stream.Read(make([]byte, 1))
+			if n != 0 || err == nil {
+				t.Fatalf("revoked credential: stream returned %d bytes, error %v", n, err)
 			}
 		}
 	}
-	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-		t.Fatalf("revoked credential timed out: %v", err)
+	elapsed := time.Since(start)
+	parent := client.firstConn(t)
+	waitPeerClosed(t, "revoked credential on a new parent", parent)
+	if got := target.payload(); len(got) != 0 {
+		t.Fatalf("revoked credential delivered %d bytes to target", len(got))
 	}
-	waitPeerClosed(t, "revoked credential on a new parent", client.firstConn(t))
+	// After TLS EOF, the client's read loop sets an immediate deadline in
+	// session.Close. A concurrent Write can therefore report a timeout.
+	// Require independent peer-close evidence, never a local close or expiry.
+	closedAfter := parent.readAt.Sub(start)
+	if !E.IsClosed(parent.readErr) || errors.Is(parent.readErr, net.ErrClosed) || closedAfter >= timeout {
+		t.Fatalf("no timely peer close: TLS read %v after %v, probe %v after %v", parent.readErr, closedAfter, err, elapsed)
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		if elapsed >= timeout/2 || closedAfter >= timeout/2 {
+			t.Fatalf("revoked credential timed out after %v: %v (TLS read %v after %v)", elapsed, err, parent.readErr, closedAfter)
+		}
+		t.Logf("early deadline after peer rejection: TLS read %v after %v, probe %v after %v", parent.readErr, closedAfter, err, elapsed)
+	}
 }
 
 // Removing or resetting a user must close its live streams and idle
@@ -234,7 +261,7 @@ func TestAnyTLSRemovedUserLosesSessionAndStreams(t *testing.T) {
 		t.Fatalf("UpdateUsers: %v", err)
 	}
 	waitPeerClosed(t, "old UUID idle session", resetClient.firstConn(t))
-	requireAnyTLSRejected(t, port, reset.UUID, echo)
+	requireAnyTLSRejected(t, port, reset.UUID)
 
 	if err := anyTLSEcho(keptStream, "b3"); err != nil {
 		t.Fatalf("kept user's live stream was disrupted: %v", err)
@@ -340,7 +367,7 @@ func TestAnyTLSCredentialRotation(t *testing.T) {
 			}
 			waitPeerClosed(t, mode, old)
 			if password != user.UUID {
-				requireAnyTLSRejected(t, port, user.UUID, echo)
+				requireAnyTLSRejected(t, port, user.UUID)
 			}
 			if err := anyTLSEcho(fresh, "still authorized"); err != nil {
 				t.Fatal(err)
