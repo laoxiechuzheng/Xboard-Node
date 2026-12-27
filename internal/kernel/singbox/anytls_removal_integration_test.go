@@ -189,11 +189,16 @@ func requireAnyTLSRejected(t *testing.T, port int, password string) {
 	if got := target.payload(); len(got) != 0 {
 		t.Fatalf("revoked credential delivered %d bytes to target", len(got))
 	}
-	// After TLS EOF, the client's read loop sets an immediate deadline in
-	// session.Close. A concurrent Write can therefore report a timeout.
-	// Require independent peer-close evidence, never a local close or expiry.
+	// After TLS EOF or TCP RST, the client's session.Close sets an immediate
+	// deadline and closes the socket, so whichever of Read/Write loses the race
+	// can see i/o timeout or net.ErrClosed. Require independent peer-close
+	// evidence (EOF/RST/EPIPE, never local close or deadline expiry) on either
+	// the TLS reader or the probe itself.
+	isPeerClose := func(e error, after time.Duration) bool {
+		return e != nil && E.IsClosed(e) && !errors.Is(e, net.ErrClosed) && !errors.Is(e, io.ErrClosedPipe) && after < timeout
+	}
 	closedAfter := parent.readAt.Sub(start)
-	if !E.IsClosed(parent.readErr) || errors.Is(parent.readErr, net.ErrClosed) || closedAfter >= timeout {
+	if !isPeerClose(parent.readErr, closedAfter) && !isPeerClose(err, elapsed) {
 		t.Fatalf("no timely peer close: TLS read %v after %v, probe %v after %v", parent.readErr, closedAfter, err, elapsed)
 	}
 	var ne net.Error
