@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -8,8 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"os"
+	"runtime"
 	"strconv"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,7 +26,6 @@ import (
 	coreTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	E "github.com/sagernet/sing/common/exceptions"
 	singM "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/uot"
 	"github.com/sagernet/sing/service"
@@ -161,53 +165,165 @@ func newAnyTLSEchoServer(t *testing.T) net.Addr {
 	return echo.Addr()
 }
 
-// DialContext can return before authentication. Probe a dedicated target so
-// traffic on a kept user's connection cannot obscure a leaked request.
+func anyTLSPeerClose(err error, write bool) bool {
+	// Windows syscall.ECONNRESET is distinct from Winsock's WSAECONNRESET.
+	// WSAECONNABORTED (10053) and WSAESHUTDOWN (10058) can be local.
+	if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) ||
+		(runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10054))) {
+		return true
+	}
+	if write {
+		return errors.Is(err, syscall.EPIPE)
+	}
+	var alert tls.AlertError
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &alert)
+}
+
+func TestAnyTLSPeerCloseEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		err         error
+		read, write bool
+	}{
+		{io.EOF, true, true},
+		{io.ErrUnexpectedEOF, true, false},
+		{tls.AlertError(40), true, false},
+		{syscall.ECONNRESET, true, true},
+		{syscall.EPIPE, false, true},
+		{syscall.Errno(10054), runtime.GOOS == "windows", runtime.GOOS == "windows"},
+		{syscall.Errno(10053), false, false},
+		{syscall.Errno(10058), false, false},
+		{syscall.ENOTCONN, false, false},
+		{syscall.Errno(10057), false, false},
+		{http.ErrServerClosed, false, false},
+		{net.ErrClosed, false, false},
+		{os.ErrClosed, false, false},
+		{io.ErrClosedPipe, false, false},
+		{os.ErrDeadlineExceeded, false, false},
+		{context.DeadlineExceeded, false, false},
+		{context.Canceled, false, false},
+		{nil, false, false},
+	} {
+		for _, err := range []error{tc.err, &net.OpError{Op: "probe", Net: "tcp", Err: tc.err}} {
+			if got := anyTLSPeerClose(err, false); got != tc.read {
+				t.Errorf("TLS read %v: peer close = %v, want %v", tc.err, got, tc.read)
+			}
+			if got := anyTLSPeerClose(err, true); got != tc.write {
+				t.Errorf("TLS write %v: peer close = %v, want %v", tc.err, got, tc.write)
+			}
+		}
+	}
+}
+
+// Coalesce the native client's prologue, open and payload into a single TLS
+// write. Otherwise a rejection of the first record races the later writes
+// and session.Close can replace the actual peer error with a local abort.
+type anyTLSProbeConn struct {
+	*peerClosedConn
+	mu      sync.Mutex
+	pending *bytes.Buffer
+}
+
+func (c *anyTLSProbeConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending != nil {
+		return c.pending.Write(p)
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *anyTLSProbeConn) flush() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	data := c.pending.Bytes()
+	c.pending = nil
+	n, err := c.Conn.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func sendAnyTLSProbe(t *testing.T, ctx context.Context, port int, password string, target net.Addr) (*peerClosedConn, net.Conn, error) {
+	t.Helper()
+	secure, err := anyTLSWhitelistDial(ctx, port, "anytls.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { secure.Close() })
+	parent := &peerClosedConn{Conn: secure, closed: make(chan struct{})}
+	probe := &anyTLSProbeConn{peerClosedConn: parent, pending: new(bytes.Buffer)}
+	client, err := anytls.NewClient(anytls.ClientOptions{
+		Password: password,
+		DialOut:  func(context.Context) (net.Conn, error) { return probe, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	stream, err := client.DialContext(ctx, singM.SocksaddrFromNet(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stream.Close() })
+	deadline, _ := ctx.Deadline()
+	stream.SetDeadline(deadline)
+	if _, err := stream.Write([]byte("stale")); err != nil {
+		t.Fatal(err)
+	}
+	secure.SetDeadline(deadline)
+	return parent, stream, probe.flush()
+}
+
+// A positive control shows that the same coalesced request is valid on the
+// wire and would reach the echo server if the password were still accepted.
+func TestAnyTLSRejectionProbeValidCredential(t *testing.T) {
+	_, port, user := startAnyTLSTestUser(t)
+	target := newRecordingEchoServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, stream, err := sendAnyTLSProbe(t, ctx, port, user.UUID, target.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply [5]byte
+	if _, err := io.ReadFull(stream, reply[:]); err != nil || string(reply[:]) != "stale" || target.payload() != "stale" {
+		t.Fatalf("positive control: reply=%q target=%q err=%v", reply, target.payload(), err)
+	}
+}
+
 func requireAnyTLSRejected(t *testing.T, port int, password string) {
 	t.Helper()
 	const timeout = 3 * time.Second
 	target := newRecordingEchoServer(t)
-	client := newAnyTLSRemovalClient(t, port, password)
 	start := time.Now()
 	ctx, cancel := context.WithDeadline(t.Context(), start.Add(timeout))
 	defer cancel()
-	stream, err := client.client.DialContext(ctx, singM.SocksaddrFromNet(target.addr))
-	if err == nil {
-		defer stream.Close()
-		stream.SetDeadline(start.Add(timeout))
-		if _, err = stream.Write([]byte("stale")); err == nil {
-			var n int
-			n, err = stream.Read(make([]byte, 1))
-			if n != 0 || err == nil {
-				t.Fatalf("revoked credential: stream returned %d bytes, error %v", n, err)
-			}
+	parent, stream, writeErr := sendAnyTLSProbe(t, ctx, port, password, target.addr)
+	writtenAfter := time.Since(start)
+	probeErr := writeErr
+	if writeErr == nil {
+		var n int
+		if n, probeErr = stream.Read(make([]byte, 1)); n != 0 || probeErr == nil {
+			t.Fatalf("revoked credential: stream returned %d bytes, error %v", n, probeErr)
 		}
 	}
 	elapsed := time.Since(start)
-	parent := client.firstConn(t)
 	waitPeerClosed(t, "revoked credential on a new parent", parent)
 	if got := target.payload(); len(got) != 0 {
 		t.Fatalf("revoked credential delivered %d bytes to target", len(got))
 	}
-	// After TLS EOF or TCP RST, the client's session.Close sets an immediate
-	// deadline and closes the socket, so whichever of Read/Write loses the race
-	// can see i/o timeout or net.ErrClosed. Require independent peer-close
-	// evidence (EOF/RST/EPIPE, never local close or deadline expiry) on either
-	// the TLS reader or the probe itself.
-	isPeerClose := func(e error, after time.Duration) bool {
-		return e != nil && E.IsClosed(e) && !errors.Is(e, net.ErrClosed) && !errors.Is(e, io.ErrClosedPipe) && after < timeout
-	}
+	// A stream error can be synthesized locally. Only the underlying TLS
+	// read and the actual TLS write can supply evidence of a peer close.
 	closedAfter := parent.readAt.Sub(start)
-	if !isPeerClose(parent.readErr, closedAfter) && !isPeerClose(err, elapsed) {
-		t.Fatalf("no timely peer close: TLS read %v after %v, probe %v after %v", parent.readErr, closedAfter, err, elapsed)
-	}
 	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
-		if elapsed >= timeout/2 || closedAfter >= timeout/2 {
-			t.Fatalf("revoked credential timed out after %v: %v (TLS read %v after %v)", elapsed, err, parent.readErr, closedAfter)
-		}
-		t.Logf("early deadline after peer rejection: TLS read %v after %v, probe %v after %v", parent.readErr, closedAfter, err, elapsed)
+	if errors.As(probeErr, &ne) && ne.Timeout() && (elapsed >= timeout/2 || closedAfter >= timeout/2) {
+		t.Fatalf("revoked credential timed out after %v: %v (TLS read %v after %v)", elapsed, probeErr, parent.readErr, closedAfter)
 	}
+	if closedAfter >= timeout || writtenAfter >= timeout || (!anyTLSPeerClose(parent.readErr, false) && !anyTLSPeerClose(writeErr, true)) {
+		t.Fatalf("no timely peer close: TLS read %v after %v, TLS write %v after %v", parent.readErr, closedAfter, writeErr, writtenAfter)
+	}
+	t.Logf("revoked credential: TLS read %v after %v, TLS write %v after %v, target 0 bytes", parent.readErr, closedAfter, writeErr, writtenAfter)
 }
 
 // Removing or resetting a user must close its live streams and idle

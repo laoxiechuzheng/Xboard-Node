@@ -1,12 +1,17 @@
 package singbox
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,8 +19,18 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/experimental"
+	"github.com/sagernet/sing-box/experimental/clashapi"
+	"github.com/sagernet/sing-box/option"
+	singM "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
+
+// The normal CI test tags omit with_clash_api. Exercise the production
+// constructor in this test binary even when include registered its stub.
+func init() {
+	experimental.RegisterClashServerConstructor(clashapi.NewServer)
+}
 
 func reloadEcho(t *testing.T, port int, user model.UserSpec, target net.Addr, payload string) net.Conn {
 	t.Helper()
@@ -521,4 +536,236 @@ func TestSingBoxReloadFailedRestorationStopsBox(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloadEcho(t, port, user, newAnyTLSEchoServer(t), "restarted")
+}
+
+func controllerConfig(t *testing.T, path, address, download, cache string) {
+	t.Helper()
+	api := M{"external_controller": address}
+	if download != "" {
+		api["external_ui"] = t.TempDir()
+		api["external_ui_download_url"] = download
+	}
+	experimental := M{"clash_api": api}
+	if cache != "" {
+		experimental["cache_file"] = M{"enabled": true, "path": cache}
+	}
+	data, err := json.Marshal(M{"experimental": experimental})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkController(t *testing.T, addr string) {
+	t.Helper()
+	client := http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	response, err := client.Get("http://" + addr + "/version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var version struct{ Version string }
+	if err := json.NewDecoder(response.Body).Decode(&version); err != nil || response.StatusCode != 200 || version.Version == "" {
+		t.Fatalf("controller %s returned status %d, version=%q err=%v", addr, response.StatusCode, version.Version, err)
+	}
+}
+
+func newClashNode(t *testing.T, cache string) (*SingBox, string, model.UserSpec, *hysteria2AuditCapture) {
+	t.Helper()
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTCPPort(t)))
+	file := filepath.Join(t.TempDir(), "controller.json")
+	controllerConfig(t, file, addr, "", cache)
+	audit := &hysteria2AuditCapture{}
+	instance := New(config.KernelConfig{Type: "singbox", LogLevel: "none", CustomConfig: file, AuditSink: audit,
+		CustomRoute: []M{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}},
+	})
+	kept := model.UserSpec{ID: 110, UUID: "00000000-0000-4000-8000-000000000110"}
+	startAnyTLSRemovalKernel(t, instance, freeTCPPort(t), []model.UserSpec{kept})
+	t.Cleanup(instance.Stop)
+	checkController(t, addr)
+	return instance, addr, kept, audit
+}
+
+func TestSingBoxReloadClashController(t *testing.T) {
+	s, controller, user, _ := newClashNode(t, "")
+	target := newAnyTLSEchoServer(t)
+	previous := s.ctx
+	next := *s.nodeConfig
+	next.ServerPort = freeTCPPort(t)
+	users := []model.UserSpec{user}
+	if err := s.Reload(&next, users, s.tls); err != nil {
+		t.Fatal(err)
+	}
+	if previous.Err() == nil {
+		t.Fatal("original controller still active")
+	}
+	checkController(t, controller)
+	reloadEcho(t, next.ServerPort, user, target, "after move").Close()
+
+	// The candidate has to release the controller first. A bind failure on
+	// the new business port must bring back both endpoints.
+	broken := next
+	broken.ServerPort = occupiedReloadPort(t)
+	if err := s.Start(&broken, users, s.tls); err == nil || !strings.Contains(err.Error(), "bind") {
+		t.Fatalf("expected bind failure: %v", err)
+	}
+	checkController(t, controller)
+	reloadEcho(t, next.ServerPort, user, target, "after rollback").Close()
+
+	// A separate controller leaves this generation draining. Reclaim only
+	// the conflicting generation on a later return to its address.
+	oldStream := reloadEcho(t, next.ServerPort, user, target, "first")
+	first := s.ctx
+	other := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTCPPort(t)))
+	controllerConfig(t, s.cfg.CustomConfig, other, "", "")
+	second := next
+	second.ServerPort = freeTCPPort(t)
+	if err := s.Start(&second, users, s.tls); err != nil {
+		t.Fatal(err)
+	}
+	if err := anyTLSEcho(oldStream, "draining"); err != nil {
+		t.Fatal(err)
+	}
+	checkController(t, other)
+	secondStream := reloadEcho(t, second.ServerPort, user, target, "second")
+	controllerConfig(t, s.cfg.CustomConfig, controller, "", "")
+	third := second
+	third.ServerPort = freeTCPPort(t)
+	if err := s.Start(&third, users, s.tls); err != nil {
+		t.Fatal(err)
+	}
+	if first.Err() == nil {
+		t.Fatal("draining controller still owns original address")
+	}
+	checkController(t, controller)
+	if err := anyTLSEcho(secondStream, "independent"); err != nil {
+		t.Fatal(err)
+	}
+	secondStream.Close()
+	waitClosed(t, "unrelated controller drain", func() bool { return len(drainingTrackers(s)) == 0 })
+}
+
+func TestSingBoxReloadClashPendingAdmission(t *testing.T) {
+	// Force the old box to release both listeners. A successful check after
+	// the late failure now proves restoration, not just uninterrupted service.
+	cache := filepath.Join(t.TempDir(), "shared.db")
+	s, controller, kept, audit := newClashNode(t, cache)
+	previous := s.ctx
+	oldPort := s.nodeConfig.ServerPort
+	removed := model.UserSpec{ID: 111, UUID: "00000000-0000-4000-8000-000000000111"}
+	added := model.UserSpec{ID: 112, UUID: "00000000-0000-4000-8000-000000000112"}
+	if _, err := s.AddUsers([]model.UserSpec{removed}); err != nil {
+		t.Fatal(err)
+	}
+	target := newRecordingEchoServer(t)
+	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	reached, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	signalReached := sync.OnceFunc(func() { close(reached) })
+	ui := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		signalReached()
+		<-resume
+		http.Error(w, "not available", http.StatusServiceUnavailable)
+	}))
+	defer ui.Close()
+	defer unblock()
+	// The UI fetch blocks the final stage. Its HTTP failure is logged only;
+	// the occupied controller socket then causes the actual Start failure.
+	controllerConfig(t, s.cfg.CustomConfig, occupied.Addr().String(), ui.URL, cache)
+	next := *s.nodeConfig
+	next.ServerPort = freeTCPPort(t)
+	cert := s.tls
+	done := make(chan error, 1)
+	go func() { done <- s.Start(&next, []model.UserSpec{kept, added}, cert) }()
+	select {
+	case <-reached:
+		if previous.Err() == nil {
+			t.Fatal("old controller never released during handoff")
+		}
+	case err := <-done:
+		t.Fatalf("startup did not reach the UI fetch: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup never reached the final stage")
+	}
+	var clients sync.WaitGroup
+	for i := range 6 {
+		client := newAnyTLSRemovalClient(t, next.ServerPort, added.UUID)
+		clients.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			stream, err := client.client.DialContext(ctx, singM.SocksaddrFromNet(target.addr))
+			if err == nil {
+				defer stream.Close()
+				if err := anyTLSEcho(stream, fmt.Sprintf("pending-%d", i)); err == nil {
+					t.Errorf("pending client %d transferred data", i)
+				}
+			}
+			client.mu.Lock()
+			dialed := len(client.dialed)
+			client.mu.Unlock()
+			if dialed == 0 {
+				t.Errorf("probe %d never established TLS with candidate: %v", i, err)
+			}
+		})
+	}
+	clients.Wait()
+	unblock()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "external controller listen") {
+			t.Fatalf("unexpected startup result: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("candidate did not finish")
+	}
+	if payload, events := target.payload(), audit.snapshot(); payload != "" || len(events) != 0 {
+		t.Fatalf("startup leaked payload %q, events=%v", payload, events)
+	}
+	t.Log("6 pending TLS clients, 0 payload bytes, 0 audit events before rollback")
+	checkController(t, controller)
+	rejectLateAnyTLS(t, acceptedAnyTLS(t, oldPort), removed.UUID)
+	rejectLateAnyTLS(t, acceptedAnyTLS(t, oldPort), added.UUID)
+	reloadEcho(t, oldPort, kept, target.addr, "retained").Close()
+	if got := audit.snapshot(); len(got) != 1 || got[0].UserID != kept.ID {
+		t.Fatalf("audit after failed startup: %v", got)
+	}
+}
+
+func TestSingBoxReloadClashAddresses(t *testing.T) {
+	resolve := func(address string) boxResources {
+		t.Helper()
+		opts := option.Options{Experimental: &option.ExperimentalOptions{
+			ClashAPI: &option.ClashAPIOptions{ExternalController: address},
+		}}
+		var resources boxResources
+		if err := resources.resolve(t.Context(), opts); err != nil {
+			t.Fatal(err)
+		}
+		return resources
+	}
+	for _, tc := range []struct {
+		a, b     string
+		conflict bool
+	}{
+		{"127.0.0.1:9090", "[::ffff:127.0.0.1]:9090", true},
+		{"0.0.0.0:9090", "127.0.0.1:9090", true},
+		{":9090", "127.0.0.1:9090", true},
+		{"[::]:9090", "[::1]:9090", true},
+		{"0.0.0.0:9090", "[::1]:9090", false},
+		{"127.0.0.1:9090", "127.0.0.2:9090", false},
+		{"127.0.0.1:9090", "127.0.0.1:9091", false},
+		{"127.0.0.1:0", "127.0.0.1:0", false},
+		{"", "", false},
+	} {
+		a, b := resolve(tc.a), resolve(tc.b)
+		if a.conflicts(b) != tc.conflict || b.conflicts(a) != tc.conflict {
+			t.Errorf("controller %q vs %q: want conflict=%v", tc.a, tc.b, tc.conflict)
+		}
+	}
 }

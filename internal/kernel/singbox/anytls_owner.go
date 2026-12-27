@@ -24,8 +24,9 @@ type anyTLSOwnerRegistry struct {
 }
 
 func (r anyTLSOwnerRegistry) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag, kind string, options any) (adapter.Inbound, error) {
-	if kind != "anytls" {
-		return r.InboundRegistry.Create(ctx, router, logger, tag, kind, options)
+	gated := inboundRouter{Router: router, tracker: r.tracker, anyTLS: kind == "anytls"}
+	if !gated.anyTLS {
+		return r.InboundRegistry.Create(ctx, gated, logger, tag, kind, options)
 	}
 	original, ok := options.(*option.AnyTLSInboundOptions)
 	if !ok || original == nil {
@@ -34,7 +35,7 @@ func (r anyTLSOwnerRegistry) Create(ctx context.Context, router adapter.Router, 
 	opts := *original
 	in := &ownedAnyTLS{tracker: r.tracker}
 	opts.Users = in.bind(opts.Users)
-	raw, err := r.InboundRegistry.Create(ctx, anyTLSOwnerRouter{router}, logger, tag, kind, &opts)
+	raw, err := r.InboundRegistry.Create(ctx, gated, logger, tag, kind, &opts)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +108,25 @@ func (in *ownedAnyTLS) CloseUserSessions(users ...string) int {
 	return in.anyTLSInboundAPI.CloseUserSessions(in.resolve(users)...)
 }
 
-type anyTLSOwnerRouter struct{ adapter.Router }
+// Stop requests before rule evaluation or outbound dialing. Inbounds may
+// already accept while the last services are still starting. Both the legacy
+// and callback APIs are used by the supported protocols.
+type inboundRouter struct {
+	adapter.Router
+	tracker *ConnTracker
+	anyTLS  bool
+}
+
+func (r inboundRouter) admit(ctx context.Context, metadata *adapter.InboundContext) context.Context {
+	if r.tracker.suspended.Load() {
+		return nil
+	}
+	if r.anyTLS {
+		return withAnyTLSOwner(ctx, metadata)
+	}
+	return ctx
+}
+
 type anyTLSOwnerKey struct{}
 
 func withAnyTLSOwner(ctx context.Context, metadata *adapter.InboundContext) context.Context {
@@ -125,8 +144,26 @@ func withAnyTLSOwner(ctx context.Context, metadata *adapter.InboundContext) cont
 	return context.WithValue(ctx, anyTLSOwnerKey{}, userGrant{id: id, generation: generation})
 }
 
-func (r anyTLSOwnerRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx = withAnyTLSOwner(ctx, &metadata)
+func (r inboundRouter) RouteConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
+	ctx = r.admit(ctx, &metadata)
+	if ctx == nil {
+		_ = conn.Close()
+		return net.ErrClosed
+	}
+	return r.Router.RouteConnection(ctx, conn, metadata)
+}
+
+func (r inboundRouter) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
+	ctx = r.admit(ctx, &metadata)
+	if ctx == nil {
+		_ = conn.Close()
+		return net.ErrClosed
+	}
+	return r.Router.RoutePacketConnection(ctx, conn, metadata)
+}
+
+func (r inboundRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx = r.admit(ctx, &metadata)
 	if ctx == nil {
 		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
 		return
@@ -134,8 +171,8 @@ func (r anyTLSOwnerRouter) RouteConnectionEx(ctx context.Context, conn net.Conn,
 	r.Router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (r anyTLSOwnerRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx = withAnyTLSOwner(ctx, &metadata)
+func (r inboundRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx = r.admit(ctx, &metadata)
 	if ctx == nil {
 		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
 		return

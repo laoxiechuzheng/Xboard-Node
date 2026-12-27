@@ -53,9 +53,9 @@ type SingBox struct {
 	// TUIC authenticates sessions by array index too, so it gets the same slots.
 	tuicUsers []option.TUICUser
 
-	// connTracker is our lightweight in-process byte/IP tracker.
-	// Created fresh on every Start (full restart).
-	// User-only and rule-only reloads retain this tracker.
+	// Accounting and device occupancy span box replacements. Grants,
+	// socket indices and the drain counter remain local to each tracker.
+	accounts    *accounting
 	connTracker *ConnTracker
 
 	// Later revocations must reach both streams and idle parent sessions
@@ -87,7 +87,7 @@ func collectUserSessionClosers(ctx context.Context) []adapter.UserSessionCloser 
 }
 
 func New(cfg config.KernelConfig) *SingBox {
-	return &SingBox{cfg: cfg}
+	return &SingBox{cfg: cfg, accounts: newAccounting()}
 }
 
 var _ kernel.Kernel = (*SingBox)(nil)
@@ -214,14 +214,6 @@ func (s *SingBox) IsRunning() bool {
 	return s.box != nil
 }
 
-// connTrackerLocked returns the connTracker under a read-optimised lock.
-func (s *SingBox) connTrackerSafe() *ConnTracker {
-	s.mu.Lock()
-	ct := s.connTracker
-	s.mu.Unlock()
-	return ct
-}
-
 // SetSpeedLimitFunc configures per-user bandwidth throttling.
 func (s *SingBox) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) {
 	s.mu.Lock()
@@ -245,20 +237,12 @@ func (s *SingBox) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 
 // UpdateGlobalDevices updates the global device state from panel (for multi-node).
 func (s *SingBox) UpdateGlobalDevices(users map[int][]string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.connTracker != nil {
-		s.connTracker.UpdateGlobalDevices(users)
-	}
+	s.accounts.UpdateGlobalDevices(users)
 }
 
 // ClearGlobalDevices clears the global device state (on WS disconnect).
 func (s *SingBox) ClearGlobalDevices() {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.connTracker != nil {
-		s.connTracker.ClearGlobalDevices()
-	}
+	s.accounts.ClearGlobalDevices()
 }
 
 // ─── User management (non-disruptive) ───────────────────────────────────────
@@ -496,11 +480,7 @@ func (s *SingBox) updateInboundUsersLocked(existing adapter.Inbound, inb option.
 
 // ─── Observability ──────────────────────────────────────────────────────────
 func (s *SingBox) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
-	ct := s.connTrackerSafe()
-	if ct == nil {
-		return nil, nil, 0, nil
-	}
-	traffic, aliveIPs, connCount = ct.GetUserTraffic()
+	traffic, aliveIPs, connCount = s.accounts.GetUserTraffic()
 	return traffic, aliveIPs, connCount, nil
 }
 

@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,7 +32,7 @@ import (
 type boxConfig struct {
 	core             []byte
 	static, listener [sha256.Size]byte
-	cachePath        string
+	resources        boxResources
 	port             int
 }
 
@@ -106,6 +108,62 @@ func sameCacheFile(a, b string) bool {
 	return err == nil && os.SameFile(one, two)
 }
 
+// Only these resources require closing the whole incumbent box. A business
+// listener alone can be detached while its authenticated connections drain.
+type boxResources struct {
+	cachePath  string
+	controller netip.AddrPort
+}
+
+func (r *boxResources) resolve(ctx context.Context, opts option.Options) error {
+	if r.cachePath == "" {
+		path, err := cacheFilePath(ctx, opts)
+		if err != nil {
+			return fmt.Errorf("resolve cache: %w", err)
+		}
+		r.cachePath = path
+	}
+	if r.cachePath != "" {
+		opts.Experimental.CacheFile.Path = r.cachePath
+	}
+	if opts.Experimental == nil || opts.Experimental.ClashAPI == nil {
+		return nil
+	}
+	api := opts.Experimental.ClashAPI
+	if api.ExternalController == "" {
+		return nil
+	}
+	if !r.controller.IsValid() {
+		addr, err := net.ResolveTCPAddr("tcp", api.ExternalController)
+		if err != nil {
+			return fmt.Errorf("resolve Clash controller: %w", err)
+		}
+		ip := addr.AddrPort().Addr().Unmap()
+		if !ip.IsValid() {
+			ip = netip.IPv6Unspecified()
+		}
+		r.controller = netip.AddrPortFrom(ip, uint16(addr.Port))
+	}
+	// Bind the exact address compared above, even if a hostname resolves
+	// differently by the time Start runs or the old box is restored.
+	api.ExternalController = r.controller.String()
+	return nil
+}
+
+func (r boxResources) conflicts(other boxResources) bool {
+	if sameCacheFile(r.cachePath, other.cachePath) {
+		return true
+	}
+	a, b := r.controller, other.controller
+	if a.Port() == 0 || a.Port() != b.Port() {
+		return false
+	}
+	// The Clash server uses tcp4 for 0.0.0.0 and dual-stack tcp for [::].
+	x, y := a.Addr(), b.Addr()
+	return x == y || x == netip.IPv6Unspecified() || y == netip.IPv6Unspecified() ||
+		(x.Is4() && y.Is4() && (x.IsUnspecified() || y.IsUnspecified()))
+}
+
 type preparedBox struct {
 	instance *box.Box
 	ctx      context.Context
@@ -117,7 +175,7 @@ type preparedBox struct {
 
 // box.New constructs the inbound (including AnyTLS padding validation) and
 // validates the route targets. Neither the listener nor cache is open yet.
-func (s *SingBox) prepareBox(cfg boxConfig, node *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, tracker *ConnTracker) (*preparedBox, error) {
+func (s *SingBox) prepareBox(cfg boxConfig, node *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) (*preparedBox, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ctx = include.Context(ctx)
 	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, cfg.core)
@@ -131,26 +189,21 @@ func (s *SingBox) prepareBox(cfg boxConfig, node *model.NodeSpec, users []model.
 		return nil, fmt.Errorf("parse inbound: %w", err)
 	}
 	opts.Inbounds = []option.Inbound{inb}
-	if cfg.cachePath == "" {
-		cfg.cachePath, err = cacheFilePath(ctx, opts)
-		if err != nil {
-			cancel()
-			return nil, fmt.Errorf("resolve cache: %w", err)
-		}
+	if err := cfg.resources.resolve(ctx, opts); err != nil {
+		cancel()
+		return nil, err
 	}
-	if cfg.cachePath != "" {
-		opts.Experimental.CacheFile.Path = cfg.cachePath
+	tracker := newConnTracker(idleTimeoutFromConfig(s.cfg), s.accounts)
+	// Inbounds start accepting before late services (notably Clash) start.
+	// Include restored boxes in the same admission barrier.
+	tracker.suspended.Store(true)
+	tracker.SetUserMap(buildUserMap(users))
+	tracker.SetAuditSink(s.cfg.AuditSink, node.NodeID, inboundProtocol(node))
+	if s.speedLimitFunc != nil {
+		tracker.SetSpeedLimitFunc(s.speedLimitFunc)
 	}
-	if tracker == nil {
-		tracker = NewConnTracker(idleTimeoutFromConfig(s.cfg))
-		tracker.SetUserMap(buildUserMap(users))
-		tracker.SetAuditSink(s.cfg.AuditSink, node.NodeID, inboundProtocol(node))
-		if s.speedLimitFunc != nil {
-			tracker.SetSpeedLimitFunc(s.speedLimitFunc)
-		}
-		if s.deviceLimitFunc != nil {
-			tracker.SetDeviceLimitFunc(s.deviceLimitFunc)
-		}
+	if s.deviceLimitFunc != nil {
+		tracker.SetDeviceLimitFunc(s.deviceLimitFunc)
 	}
 	ctx = service.ContextWith[adapter.InboundRegistry](ctx, anyTLSOwnerRegistry{
 		InboundRegistry: service.FromContext[adapter.InboundRegistry](ctx), tracker: tracker,
@@ -169,6 +222,7 @@ func (s *SingBox) installBoxLocked(next *preparedBox, node *model.NodeSpec, user
 	s.connTracker, s.runningConfig = next.tracker, next.config
 	s.nodeConfig, s.users, s.tls = node, slices.Clone(users), tls
 	s.resetSlotsLocked(next.inbound)
+	next.tracker.suspended.Store(false)
 	go next.tracker.runIdleJanitor(next.ctx)
 }
 
@@ -196,9 +250,9 @@ func (s *SingBox) Start(node *model.NodeSpec, users []model.UserSpec, tls kernel
 }
 
 // Rebuild from the committed snapshot, never the candidate's disk file.
-// Retain accounting and the already narrowed grants.
+// Preserve the shared ledger, but only grant the already narrowed user set.
 func (s *SingBox) restoreBoxLocked() error {
-	restored, err := s.prepareBox(s.runningConfig, s.nodeConfig, s.users, s.tls, s.connTracker)
+	restored, err := s.prepareBox(s.runningConfig, s.nodeConfig, s.users, s.tls)
 	if err != nil {
 		return err
 	}
@@ -211,23 +265,23 @@ func (s *SingBox) restoreBoxLocked() error {
 }
 
 // replaceBoxLocked publishes nothing from the candidate until Start succeeds.
-// A shared bbolt cache requires an exclusive handoff. With independent caches,
-// only a conflicting listener is released, and existing sessions may drain.
+// A shared bbolt cache or Clash controller requires an exclusive handoff.
+// With independent resources the existing sessions may drain.
 func (s *SingBox) replaceBoxLocked(cfg boxConfig, node *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	next, err := s.prepareBox(cfg, node, users, tls, nil)
+	next, err := s.prepareBox(cfg, node, users, tls)
 	if err != nil {
 		return err
 	}
-	if err = s.releaseDrainingCacheLocked(next.config.cachePath); err != nil {
+	if err = s.releaseDrainingResourcesLocked(next.config.resources); err != nil {
 		next.instance.Close()
 		next.cancel()
-		return fmt.Errorf("release draining cache: %w", err)
+		return fmt.Errorf("release draining resources: %w", err)
 	}
 
 	oldBox, oldCtx, oldCancel, oldTracker := s.box, s.ctx, s.cancel, s.connTracker
 	oldConfig := s.runningConfig
 	oldClosers := collectUserSessionClosers(oldCtx)
-	shared := oldBox != nil && sameCacheFile(oldConfig.cachePath, next.config.cachePath)
+	shared := oldBox != nil && oldConfig.resources.conflicts(next.config.resources)
 	rebind := oldBox != nil && oldConfig.port == cfg.port
 	switch {
 	case shared:
@@ -271,7 +325,7 @@ func (s *SingBox) replaceBoxLocked(cfg boxConfig, node *model.NodeSpec, users []
 			s.draining = make(map[*ConnTracker]*drainingBox)
 		}
 		d := &drainingBox{
-			tracker: oldTracker, closers: oldClosers, cachePath: oldConfig.cachePath,
+			tracker: oldTracker, closers: oldClosers, resources: oldConfig.resources,
 			retire: make(chan struct{}), closed: make(chan struct{}),
 		}
 		s.draining[oldTracker] = d
@@ -285,8 +339,10 @@ func (s *SingBox) replaceBoxLocked(cfg boxConfig, node *model.NodeSpec, users []
 // Close the full scope so the cache flusher finishes before bbolt releases
 // its lock. Never advertise a running box if a restoration itself fails.
 func (s *SingBox) closeCurrentLocked() error {
+	s.connTracker.suspended.Store(true)
 	err := s.box.Close()
 	s.cancel()
+	s.connTracker.SetUserMap(nil)
 	s.box, s.ctx, s.cancel = nil, nil, nil
 	return err
 }
@@ -308,17 +364,17 @@ func (s *SingBox) restoreListenerLocked() error {
 type drainingBox struct {
 	tracker   *ConnTracker
 	closers   []adapter.UserSessionCloser
-	cachePath string
+	resources boxResources
 	retire    chan struct{}
 	closed    chan struct{}
 	closeErr  error
 }
 
-// A→B→A may need A's cache before its normal drain timeout. The recycler
+// A→B→A may need A's resources before its normal drain timeout. The recycler
 // alone owns Close. It signals completion before taking s.mu to unregister.
-func (s *SingBox) releaseDrainingCacheLocked(path string) error {
+func (s *SingBox) releaseDrainingResourcesLocked(resources boxResources) error {
 	for tracker, d := range s.draining {
-		if !sameCacheFile(d.cachePath, path) {
+		if !resources.conflicts(d.resources) {
 			continue
 		}
 		close(d.retire)
@@ -344,8 +400,10 @@ drain:
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+	d.tracker.suspended.Store(true)
 	d.closeErr = oldBox.Close()
 	oldCancel()
+	d.tracker.SetUserMap(nil)
 	close(d.closed)
 	s.mu.Lock()
 	delete(s.draining, d.tracker)

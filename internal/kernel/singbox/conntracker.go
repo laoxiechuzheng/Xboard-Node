@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -21,11 +20,20 @@ import (
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
-// ipPool caches ipSnapshot maps to reduce allocations.
-var ipPool = sync.Pool{
-	New: func() interface{} {
-		return make(map[string]struct{}, 16)
-	},
+// Each SingBox owns one ledger for its lifetime. A retiring connection
+// continues writing to the same counters and IP references as its successor.
+// Grants and connection indexes belong only to the individual ConnTracker.
+type accounting struct {
+	statsMu sync.RWMutex
+	users   map[int]*userStats
+
+	globalMu         sync.RWMutex
+	globalDevices    map[int]map[string]bool
+	globalLastUpdate time.Time
+}
+
+func newAccounting() *accounting {
+	return &accounting{users: make(map[int]*userStats)}
 }
 
 // ─── Per-user statistics ────────────────────────────────────────────────────
@@ -45,9 +53,13 @@ type userStats struct {
 // addConn registers a new connection from sourceIP.
 func (u *userStats) addConn(sourceIP string) {
 	u.mu.Lock()
+	u.addConnLocked(sourceIP)
+	u.mu.Unlock()
+}
+
+func (u *userStats) addConnLocked(sourceIP string) {
 	u.connCount++
 	u.ips[sourceIP]++
-	u.mu.Unlock()
 }
 
 // removeConn unregisters a connection from sourceIP.
@@ -61,50 +73,18 @@ func (u *userStats) removeConn(sourceIP string) {
 	u.mu.Unlock()
 }
 
-// distinctIPs returns the number of distinct IPs currently connected.
-func (u *userStats) distinctIPs() int {
-	u.mu.Lock()
-	n := len(u.ips)
-	u.mu.Unlock()
-	return n
-}
-
-// ipSnapshot returns a pooled copy of the current IP set.
-func (u *userStats) ipSnapshot() map[string]struct{} {
-	cp := ipPool.Get().(map[string]struct{})
-	for k := range cp {
-		delete(cp, k)
+// Take the IP set and the active count from a single per-user snapshot.
+func (u *userStats) online() (map[string]bool, int) {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	if u.connCount == 0 {
+		return nil, 0
 	}
-	u.mu.Lock()
+	ips := make(map[string]bool, len(u.ips))
 	for ip := range u.ips {
-		cp[ip] = struct{}{}
+		ips[ip] = true
 	}
-	u.mu.Unlock()
-	return cp
-}
-
-// releaseIPSnapshot returns the snapshot to pool.
-// Large maps are discarded to prevent memory bloat.
-func releaseIPSnapshot(m map[string]struct{}) {
-	// Discard large maps to prevent pool memory bloat
-	if len(m) > 64 {
-		return
-	}
-	ipPool.Put(m)
-}
-
-// aliveIPList returns the set of alive IPs as a boolean map (for reporting).
-func (u *userStats) aliveIPList() map[string]bool {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if len(u.ips) == 0 {
-		return nil
-	}
-	result := make(map[string]bool, len(u.ips))
-	for ip := range u.ips {
-		result[ip] = true
-	}
-	return result
+	return ips, u.connCount
 }
 
 // ─── ConnTracker ────────────────────────────────────────────────────────────
@@ -135,11 +115,13 @@ var nextGrantGeneration atomic.Uint64
 //   - Close callback to decrement IP refcounts
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
-	usersMu sync.RWMutex
-	users   map[int]*userStats       // userID → stats
-	uuidMap map[string]userGrant     // Immutable after publication, shared with AnyTLS authenticators
-	idUUID  map[int]string           // userID → UUID (naive authenticates by user ID)
-	connMap map[string]*trackedEntry // connID → live TCP conn (force-close + idle janitor)
+	*accounting
+	active    atomic.Int64 // local to this generation, for graceful drain
+	suspended atomic.Bool
+	usersMu   sync.RWMutex
+	uuidMap   map[string]userGrant     // Immutable after publication, shared with AnyTLS authenticators
+	idUUID    map[int]string           // userID → UUID (naive authenticates by user ID)
+	connMap   map[string]*trackedEntry // connID → live TCP conn (force-close + idle janitor)
 
 	// userConns indexes every live TCP and UDP connection of a known user by
 	// the UUID it authenticated with, so removing or replacing that UUID cuts
@@ -163,26 +145,28 @@ type ConnTracker struct {
 	// deviceLimitFunc resolves a user UUID to their device limit.
 	deviceLimitFunc atomic.Pointer[func(uuid string) (int, bool)]
 
-	// Multi-node device state from panel
-	globalDevices    map[int]map[string]bool // userID → IP → exists
-	globalMu         sync.RWMutex
-	globalLastUpdate time.Time
-	auditSink        audit.Sink
-	auditNodeID      int
-	auditProtocol    string
+	auditSink     audit.Sink
+	auditNodeID   int
+	auditProtocol string
 }
 
 // NewConnTracker creates a tracker.
 func NewConnTracker(idleTimeout time.Duration) *ConnTracker {
+	return newConnTracker(idleTimeout, nil)
+}
+
+func newConnTracker(idleTimeout time.Duration, shared *accounting) *ConnTracker {
+	if shared == nil {
+		shared = newAccounting()
+	}
 	return &ConnTracker{
-		users:         make(map[int]*userStats),
-		uuidMap:       make(map[string]userGrant),
-		idUUID:        make(map[int]string),
-		connMap:       make(map[string]*trackedEntry),
-		userConns:     make(map[string]*liveUserConns),
-		uuidOwners:    make(map[string]int),
-		globalDevices: make(map[int]map[string]bool),
-		idleTimeout:   idleTimeout,
+		accounting:  shared,
+		uuidMap:     make(map[string]userGrant),
+		idUUID:      make(map[int]string),
+		connMap:     make(map[string]*trackedEntry),
+		userConns:   make(map[string]*liveUserConns),
+		uuidOwners:  make(map[string]int),
+		idleTimeout: idleTimeout,
 	}
 }
 
@@ -265,6 +249,7 @@ func (t *ConnTracker) setUserMapLocked(m map[string]int) []userConn {
 	previous := t.uuidMap
 	t.uuidMap = make(map[string]userGrant, len(m))
 	t.idUUID = make(map[int]string, len(m))
+	t.statsMu.Lock()
 	for uuid, uid := range m {
 		if uuid == "" || uid <= 0 {
 			continue
@@ -286,6 +271,7 @@ func (t *ConnTracker) setUserMapLocked(m map[string]int) []userConn {
 			t.users[uid] = &userStats{ips: make(map[string]int)}
 		}
 	}
+	t.statsMu.Unlock()
 	// Revoked connections leave the index here, under the lock, so a later
 	// SetUserMap or CloseByUUID cannot collect them again while their
 	// background close is still running: each one is kicked exactly once.
@@ -345,7 +331,10 @@ func (t *ConnTracker) resolveUserLocked(ctx context.Context, metadata adapter.In
 	if (metadata.InboundType == "hysteria2" || metadata.InboundType == "tuic") && t.uuidOwners[uuid] != grant.id {
 		return uuid, userGrant{}, nil
 	}
-	return uuid, grant, t.users[grant.id]
+	t.statsMu.RLock()
+	us = t.users[grant.id]
+	t.statsMu.RUnlock()
+	return uuid, grant, us
 }
 
 // authenticatingInbounds are the inbound types that always name the
@@ -372,7 +361,7 @@ func refusesUnknown(metadata adapter.InboundContext, us *userStats) bool {
 // grant changed after resolution, even if the same owner was readmitted.
 // Must be called with usersMu held for writing.
 func (t *ConnTracker) registerLocked(uuid string, grant userGrant, connID string, conn userConn) bool {
-	if grant.generation == 0 || t.uuidMap[uuid] != grant {
+	if t.suspended.Load() || grant.generation == 0 || t.uuidMap[uuid] != grant {
 		return false
 	}
 	set := t.userConns[uuid]
@@ -393,7 +382,7 @@ func (t *ConnTracker) SetAuditSink(sink audit.Sink, nodeID int, protocol string)
 }
 
 // UpdateGlobalDevices syncs global device state from panel.
-func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string) {
+func (t *accounting) UpdateGlobalDevices(users map[int][]string) {
 	t.globalMu.Lock()
 	t.globalDevices = make(map[int]map[string]bool, len(users))
 	for uid, ips := range users {
@@ -409,7 +398,7 @@ func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string) {
 }
 
 // ClearGlobalDevices resets global device state (on WS disconnect).
-func (t *ConnTracker) ClearGlobalDevices() {
+func (t *accounting) ClearGlobalDevices() {
 	t.globalMu.Lock()
 	t.globalDevices = make(map[int]map[string]bool)
 	t.globalLastUpdate = time.Time{}
@@ -431,6 +420,10 @@ func (t *ConnTracker) RoutedConnection(
 	metadata adapter.InboundContext,
 	_ adapter.Rule, _ adapter.Outbound,
 ) net.Conn {
+	if t.suspended.Load() {
+		_ = conn.Close()
+		return conn
+	}
 	sourceIP := metadata.Source.Addr.String()
 
 	t.usersMu.RLock()
@@ -451,20 +444,9 @@ func (t *ConnTracker) RoutedConnection(
 		auditProtocol = "hysteria2"
 	}
 
-	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
-		if limit, hasLimit := (*dlf)(uuid); hasLimit {
-			if t.checkDeviceGate(us, uid, sourceIP, limit) {
-				nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
-					"user", uuid, "ip", sourceIP, "limit", limit)
-				conn.Close()
-				return conn
-			}
-		}
-	}
-	// Register connection
-	if us != nil {
-		us.addConn(sourceIP)
+	if !t.admitDevice(us, uuid, uid, sourceIP) {
+		_ = conn.Close()
+		return conn
 	}
 
 	connID := t.nextID()
@@ -516,6 +498,10 @@ func (t *ConnTracker) RoutedPacketConnection(
 	metadata adapter.InboundContext,
 	_ adapter.Rule, _ adapter.Outbound,
 ) N.PacketConn {
+	if t.suspended.Load() {
+		_ = conn.Close()
+		return conn
+	}
 	sourceIP := metadata.Source.Addr.String()
 
 	t.usersMu.RLock()
@@ -533,19 +519,9 @@ func (t *ConnTracker) RoutedPacketConnection(
 		auditProtocol = "hysteria2"
 	}
 
-	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
-		if limit, hasLimit := (*dlf)(uuid); hasLimit {
-			if t.checkDeviceGate(us, uid, sourceIP, limit) {
-				nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
-					"user", uuid, "ip", sourceIP, "limit", limit)
-				conn.Close()
-				return conn
-			}
-		}
-	}
-	if us != nil {
-		us.addConn(sourceIP)
+	if !t.admitDevice(us, uuid, uid, sourceIP) {
+		_ = conn.Close()
+		return conn
 	}
 
 	connID := t.nextID()
@@ -581,87 +557,70 @@ func (t *ConnTracker) RoutedPacketConnection(
 	return tc
 }
 
-// checkDeviceGate rejects connections exceeding device limit.
-// Strategy: merge local + global state when fresh; local-only when stale.
-func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string, limit int) bool {
+// Reserve a local reference in the same critical section as admission so
+// concurrent connections on two generations see one another.
+func (t *ConnTracker) admitDevice(us *userStats, uuid string, uid int, ip string) bool {
+	if us == nil {
+		return true
+	}
+	var limit int
+	if lookup := t.deviceLimitFunc.Load(); lookup != nil {
+		if n, ok := (*lookup)(uuid); ok {
+			limit = n
+		}
+	}
+	if limit > 0 {
+		us.mu.Lock()
+		if t.checkDeviceGateLocked(us, uid, ip, limit) {
+			us.mu.Unlock()
+			nlog.Core().Info("singbox: device limit gate-keep, rejecting connection", "user", uuid, "ip", ip, "limit", limit)
+			return false
+		}
+		us.addConnLocked(ip)
+		us.mu.Unlock()
+	} else {
+		us.addConn(ip)
+	}
+	t.active.Add(1)
+	return true
+}
+
+func (t *ConnTracker) checkDeviceGate(us *userStats, uid int, ip string, limit int) bool {
 	if us == nil || limit <= 0 {
 		return false
 	}
-
 	us.mu.RLock()
-	localIPs := make(map[string]bool, len(us.ips))
-	for ip := range us.ips {
-		localIPs[ip] = true
-	}
-	localCount := len(us.ips)
-	us.mu.RUnlock()
+	defer us.mu.RUnlock()
+	return t.checkDeviceGateLocked(us, uid, ip, limit)
+}
 
-	// Already known locally
-	if localIPs[sourceIP] {
+// Keep the original lexicographic selection policy. Counting distinct IPs
+// ahead of the candidate avoids allocating and sorting under the user lock.
+func (t *ConnTracker) checkDeviceGateLocked(us *userStats, uid int, ip string, limit int) bool {
+	if us.ips[ip] > 0 {
 		return false
 	}
-
-	// Check global state freshness
 	t.globalMu.RLock()
-	globalStale := time.Since(t.globalLastUpdate) > 60*time.Second
-	globalIPs := t.globalDevices[userID]
+	var global map[string]bool
+	if time.Since(t.globalLastUpdate) <= 60*time.Second {
+		global = t.globalDevices[uid]
+	}
 	t.globalMu.RUnlock()
-
-	// Stale or missing global state → local-only check
-	if globalStale || globalIPs == nil {
-		if localCount < limit {
-			return false
-		}
-		ipList := make([]string, 0, localCount+1)
-		for ip := range localIPs {
-			ipList = append(ipList, ip)
-		}
-		ipList = append(ipList, sourceIP)
-		sort.Strings(ipList)
-		for i := 0; i < limit && i < len(ipList); i++ {
-			if ipList[i] == sourceIP {
-				return false
-			}
-		}
-		nlog.Core().Debug("device limit: local over limit, rejecting",
-			"userID", userID, "ip", sourceIP, "localIPs", localCount, "limit", limit)
-		return true
-	}
-
-	// Known globally (from other node)
-	if globalIPs[sourceIP] {
+	if global[ip] {
 		return false
 	}
-
-	// Merge local + global
-	allIPs := make(map[string]bool)
-	for ip := range localIPs {
-		allIPs[ip] = true
-	}
-	for ip := range globalIPs {
-		allIPs[ip] = true
-	}
-
-	if len(allIPs) < limit {
-		return false
-	}
-
-	// Over limit → lexicographic selection
-	ipList := make([]string, 0, len(allIPs)+1)
-	for ip := range allIPs {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			return false
+	ahead := 0
+	for current := range us.ips {
+		if current < ip {
+			ahead++
 		}
 	}
-	nlog.Core().Debug("device limit: total over limit, rejecting",
-		"userID", userID, "ip", sourceIP, "totalIPs", len(allIPs), "limit", limit)
-	return true
+	for current := range global {
+		if current < ip && us.ips[current] == 0 {
+			ahead++
+		}
+	}
+	return ahead >= limit
 }
 
 // connIDCounter is process-wide so connection IDs stay unique across the
@@ -691,8 +650,8 @@ func formatInt36(n int64) string {
 
 // GetUserTraffic returns per-user cumulative traffic and alive IPs.
 // This is O(users), not O(connections).
-func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int) {
-	t.usersMu.RLock()
+func (t *accounting) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int) {
+	t.statsMu.RLock()
 	traffic = make(map[int][2]int64, len(t.users))
 	aliveIPs = make(map[int]map[string]bool, len(t.users))
 	for uid, us := range t.users {
@@ -702,16 +661,13 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 			traffic[uid] = [2]int64{up, down}
 		}
 
-		ips := us.aliveIPList()
+		ips, n := us.online()
 		if ips != nil {
 			aliveIPs[uid] = ips
 		}
-
-		us.mu.Lock()
-		connCount += us.connCount
-		us.mu.Unlock()
+		connCount += n
 	}
-	t.usersMu.RUnlock()
+	t.statsMu.RUnlock()
 	return
 }
 
@@ -795,17 +751,9 @@ func (t *ConnTracker) CloseByUUID(uuid string) int {
 	return len(conns)
 }
 
-// ActiveCount returns the total number of active connections.
+// ActiveCount only includes this box; a new listener cannot prolong an old drain.
 func (t *ConnTracker) ActiveCount() int {
-	t.usersMu.RLock()
-	total := 0
-	for _, us := range t.users {
-		us.mu.Lock()
-		total += us.connCount
-		us.mu.Unlock()
-	}
-	t.usersMu.RUnlock()
-	return total
+	return int(t.active.Load())
 }
 
 // removeConnRef removes the connection from connMap and the per-user index
@@ -983,6 +931,7 @@ func (c *trackedConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
+			c.tracker.active.Add(-1)
 		}
 		c.tracker.removeConnRef(c.uuid, c.connID)
 	}
@@ -1121,6 +1070,7 @@ func (c *trackedPacketConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
+			c.tracker.active.Add(-1)
 		}
 		c.tracker.removeConnRef(c.uuid, c.connID)
 	}
@@ -1170,4 +1120,7 @@ func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc)
 
 func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
 func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
-func (c *trackedPacketConn) WriterReplaceable() bool { return true }
+
+// sing unwraps replaceable packet writers before collecting counters.
+// Keep this layer until UnwrapPacketWriter hands it the download callback.
+func (c *trackedPacketConn) WriterReplaceable() bool { return c.us == nil }

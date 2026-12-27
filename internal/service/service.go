@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,8 +44,11 @@ type Service struct {
 	certRenewedFn func() bool
 	auditClient   *audit.Handle
 
-	lastConfig *model.NodeSpec // latest validated desired config, retained for retries
-	lastUsers  []model.UserSpec
+	lastConfig *model.NodeSpec  // latest validated desired config, retained for retries
+	lastUsers  []model.UserSpec // full desired list, including credentials held for a config retry
+	// deferredUsers contains only new identities from a failed config+users
+	// batch. Independent grants can still reach the old listener.
+	deferredUsers []model.UserSpec
 
 	// nodeLog is the logger with node context for this service instance.
 	nodeLog *nlog.NodeLog
@@ -501,14 +505,24 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 		return
 	}
 	state := s.machineMailbox.DrainIfReady()
-	if state.HasConfig {
-		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, Config: state.Config})
-	}
+	// One drain is one batch. Never hot-apply its candidate credentials
+	// separately after a failed config switch.
+	configChanged := state.HasConfig && s.stagePushedConfig(ctx, state.Config)
+	usersChanged := false
 	if state.HasUsers {
 		// The drained list is a full list, but only the users the drained
 		// events named count as touched by a push.
 		s.noteUserEvent(state.TouchedUserIDs, state.TouchedAllUsers)
-		s.applyPushedUsers(ctx, state.Users)
+		if !configChanged {
+			s.applyPushedUsers(ctx, state.Users)
+		} else if computeUserHash(state.Users) != s.lastUserHash {
+			s.invalidateUserCache()
+			s.updateUserState(state.Users)
+			usersChanged = true
+		}
+	}
+	if configChanged {
+		s.applyChanges(ctx, true, usersChanged)
 	}
 	if state.HasDevices {
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncDevices, DeviceUsers: state.DeviceUsers})
@@ -683,39 +697,47 @@ func (s *Service) wsDiscovery(ctx context.Context) {
 	}
 }
 
+// stagePushedConfig validates a push before combining it with any users from
+// the same mailbox drain. The hash is committed only on successful application.
+func (s *Service) stagePushedConfig(ctx context.Context, cfg *model.NodeSpec) bool {
+	if cfg == nil {
+		return false
+	}
+	newConfigHash := computeConfigHash(cfg)
+	if newConfigHash == s.lastConfigHash {
+		// Nothing to apply, but the panel has this config now: a pull in
+		// flight may have read a config the panel has since reverted.
+		s.configEventSeq.Add(1)
+		return false
+	}
+	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), cfg, s.cert.TLSCert()); err != nil {
+		nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
+		return false
+	}
+	// Initialize nodeLog on first config
+	if s.nodeLog == nil {
+		s.nodeLog = nlog.ForNode(cfg.Protocol, cfg.ServerPort)
+	}
+	s.metricsMu.Lock()
+	s.lastConfig = cfg
+	s.metricsMu.Unlock()
+	s.configEventSeq.Add(1)
+	// The desired config may differ from the last REST snapshot. Keeping
+	// its ETag would let a panel that returns to that snapshot (ABA, with
+	// the reverse push lost) answer the next reconciliation pull with 304,
+	// leaving this config in place.
+	s.invalidateConfigCache()
+	s.applyRemoteOverrides(ctx, cfg)
+	return true
+}
+
 // handleWSEvent processes data events received via WebSocket
 func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	switch event.Type {
 	case controlplane.EventSyncConfig:
-		if event.Config == nil {
-			return
+		if s.stagePushedConfig(ctx, event.Config) {
+			s.applyChanges(ctx, true, false)
 		}
-		newConfigHash := computeConfigHash(event.Config)
-		if newConfigHash == s.lastConfigHash {
-			// Nothing to apply, but the panel has this config now: a pull in
-			// flight may have read a config the panel has since reverted.
-			s.configEventSeq.Add(1)
-			return
-		}
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, s.cert.TLSCert()); err != nil {
-			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
-			return
-		}
-		// Initialize nodeLog on first config
-		if s.nodeLog == nil {
-			s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
-		}
-		s.metricsMu.Lock()
-		s.lastConfig = event.Config
-		s.metricsMu.Unlock()
-		s.configEventSeq.Add(1)
-		// The desired config may differ from the last REST snapshot. Keeping
-		// its ETag would let a panel that returns to that snapshot (ABA, with
-		// the reverse push lost) answer the next reconciliation pull with 304,
-		// leaving this config in place.
-		s.invalidateConfigCache()
-		s.applyRemoteOverrides(ctx, event.Config)
-		s.applyChanges(ctx, true, false)
 
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
@@ -1069,9 +1091,8 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		}
 	}
 
+	usersChanged := result.users != nil && result.userHash != s.lastUserHash
 	if result.users != nil {
-		usersChanged := result.userHash != s.lastUserHash
-
 		if usersChanged && !configChanged {
 			s.applyUserUpdate(ctx, result.users, result.userHash)
 		} else if usersChanged {
@@ -1105,7 +1126,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if configChanged {
-		s.applyChanges(ctx, true, false)
+		s.applyChanges(ctx, true, usersChanged)
 	}
 }
 
@@ -1124,7 +1145,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	}
 
 	s.metricsMu.RLock()
-	prevUsers = append([]model.UserSpec(nil), s.lastUsers...)
+	prevUsers = slices.Clone(s.lastUsers)
 	s.metricsMu.RUnlock()
 	prevHash = s.lastUserHash
 
@@ -1132,7 +1153,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	s.speedTracker.UpdateBuckets()
 
 	s.metricsMu.Lock()
-	s.lastUsers = append([]model.UserSpec(nil), users...)
+	s.lastUsers = slices.Clone(users)
 	s.metricsMu.Unlock()
 	s.lastUserHash = computeUserHash(users)
 	return prevUsers, prevHash
@@ -1145,7 +1166,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 	s.limiter.UpdateUsers(users)
 	s.speedTracker.UpdateBuckets()
 	s.metricsMu.Lock()
-	s.lastUsers = append([]model.UserSpec(nil), users...)
+	s.lastUsers = slices.Clone(users)
 	s.metricsMu.Unlock()
 	s.lastUserHash = hash
 }
@@ -1153,6 +1174,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 func (s *Service) recordAppliedConfig(nc *model.NodeSpec, users []model.UserSpec) {
 	s.appliedState.Config = nc
 	s.appliedState.Users = users
+	s.deferredUsers = nil
 	s.lastConfigHash = computeConfigHash(nc)
 }
 
@@ -1201,21 +1223,40 @@ func (s *Service) ensureRunning() bool {
 // Called from WS sync.users and REST polling.
 func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
 	prevUsers, prevHash := s.prepareUserState(users)
+	pending := len(s.deferredUsers) > 0
 	if !s.kernel.IsRunning() {
-		if s.lastConfig != nil && len(users) > 0 && !s.ensureRunning() {
+		if s.lastConfig != nil && len(users) > 0 && !s.ensureRunning() && !pending {
 			s.restoreUserState(prevUsers, prevHash)
 		}
 		return
 	}
 
-	added, removed, err := s.kernel.UpdateUsers(users)
+	allowed := s.lastUsers
+	var held []model.UserSpec
+	if pending {
+		held, allowed = partitionCredentials(users, s.deferredUsers)
+	}
+	added, removed, err := s.kernel.UpdateUsers(allowed)
 	if err != nil {
 		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
-		if !s.startKernel(s.lastConfig, users) {
+		if pending {
+			// Do not resurrect a later revocation by rolling the desired
+			// list back while the same candidate is still failing. Stop
+			// the old listener if it could not enforce the revocation.
+			_, revoked := partitionCredentials(s.appliedState.Users, allowed)
+			if len(revoked) > 0 {
+				s.kernel.Stop()
+				s.appliedState.Users = nil
+			}
+			s.deferredUsers = held
+		}
+		if !s.startKernel(s.lastConfig, users) && !pending {
 			s.restoreUserState(prevUsers, prevHash)
 		}
 		return
 	}
+	s.appliedState.Users = allowed
+	s.deferredUsers = held
 	if newHash != "" {
 		s.lastUserHash = newHash
 	}
@@ -1239,7 +1280,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		// update: UpdateUsers swaps the old uuid for the new one in a single
 		// diff and restarts the kernel if that fails. Removing the old uuid
 		// first could empty and stop a one-user kernel before the add.
-		if !s.kernel.IsRunning() || changesUUID(s.lastUsers, deltaUsers) {
+		if len(s.deferredUsers) > 0 || !s.kernel.IsRunning() || changesUUID(s.lastUsers, deltaUsers) {
 			s.applyUserUpdate(ctx, merged, "")
 			return
 		}
@@ -1254,6 +1295,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 				return
 			}
 		}
+		s.appliedState.Users = s.lastUsers
 		if s.nodeLog != nil && added > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users added: +%d", added))
 		}
@@ -1265,6 +1307,10 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		}
 		filtered := subtractUsers(s.lastUsers, deltaUsers)
 
+		if len(s.deferredUsers) > 0 {
+			s.applyUserUpdate(ctx, filtered, "")
+			return
+		}
 		if !s.kernel.IsRunning() {
 			s.updateUserState(filtered)
 			return
@@ -1280,6 +1326,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 				return
 			}
 		}
+		s.appliedState.Users = s.lastUsers
 		if s.nodeLog != nil && removed > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users removed: -%d", removed))
 		}
@@ -1349,6 +1396,25 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 	return out
 }
 
+// partitionCredentials matches both account and credential. Limit changes
+// neither grant a deferred identity nor revoke an otherwise retained one.
+func partitionCredentials(users, known []model.UserSpec) (matched, other []model.UserSpec) {
+	uuids := make(map[int]string, len(known))
+	for _, u := range known {
+		uuids[u.ID] = u.UUID
+	}
+	matched = make([]model.UserSpec, 0, min(len(users), len(known)))
+	other = []model.UserSpec{}
+	for _, u := range users {
+		if uuid, ok := uuids[u.ID]; ok && uuid == u.UUID {
+			matched = append(matched, u)
+		} else {
+			other = append(other, u)
+		}
+	}
+	return
+}
+
 // applyChanges applies config changes to the kernel. User-only changes are
 // handled by applyUserUpdate/applyUserDelta directly via the atomic user API.
 func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) {
@@ -1368,11 +1434,28 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 			}
 			s.kernel.Stop()
 			s.appliedState.Users = nil
+			s.deferredUsers = nil
 			// The desired stopped state is reconciled. The first future
 			// users start the kernel with the staged configuration.
 			s.lastConfigHash = computeConfigHash(s.lastConfig)
 		}
 		return
+	}
+
+	if usersChanged && s.kernel.IsRunning() {
+		// Revoke removed or rotated credentials on the old listener first.
+		// If both Reload and Start fail, only this intersection may remain
+		// active; future user-only updates must keep the additions withheld.
+		kept, held := partitionCredentials(s.lastUsers, s.appliedState.Users)
+		if len(kept) < len(s.appliedState.Users) {
+			if _, _, err := s.kernel.UpdateUsers(kept); err != nil {
+				nlog.Core().Warn("revoking users before config switch failed, stopping kernel", "error", err)
+				s.kernel.Stop()
+				kept = nil
+			}
+		}
+		s.appliedState.Users = kept
+		s.deferredUsers = held
 	}
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation

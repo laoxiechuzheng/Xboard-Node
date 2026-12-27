@@ -256,7 +256,9 @@ func idleAnyTLSParent(t *testing.T, instance *SingBox, port int, uuid string, ec
 		t.Fatal(err)
 	}
 	stream.Close()
-	waitAnyTLSStreams(t, instance, 0)
+	// Only this listener must be idle. A different generation may still
+	// hold the stream that prevents the old box from being recycled.
+	waitClosed(t, "current listener streams", func() bool { return instance.connTracker.ActiveCount() == 0 })
 	parent := client.firstConn(t)
 	requireParentOpen(t, parent)
 	return parent
@@ -298,6 +300,10 @@ func TestSingBoxDrainingAnyTLSIdleParents(t *testing.T) {
 			waitClosed(t, "old listeners", func() bool { return len(im.Inbounds()) == 0 })
 			if action != "Start" {
 				current := idleAnyTLSParent(t, instance, currentPort, user.UUID, echo)
+				waitAnyTLSStreams(t, instance, 1)
+				if oldTracker.ActiveCount() != 1 {
+					t.Fatal("only the stream holding the old generation should remain active")
+				}
 				requireParentOpen(t, target)
 				since = time.Now()
 				if action == "RemoveUsers" {
