@@ -37,12 +37,15 @@ type boxConfig struct {
 }
 
 func (s *SingBox) renderConfig(node *model.NodeSpec, tls kernel.TLSCert) (boxConfig, error) {
+	if err := validateRealityInput(node); err != nil {
+		return boxConfig{}, err
+	}
 	custom, err := kernel.LoadCustomConfig(s.cfg.CustomConfig)
 	if err != nil {
 		return boxConfig{}, err
 	}
 	cfg := buildConfig(s.cfg, node, nil, tls)
-	mergeCustomSingbox(cfg, custom)
+	mergeCustomSingbox(cfg, custom, s.cfg, node.NodeID)
 	if cfg["inbounds"] == nil {
 		return boxConfig{}, fmt.Errorf("unsupported sing-box inbound %q", node.Protocol)
 	}
@@ -65,6 +68,9 @@ func (s *SingBox) renderConfig(node *model.NodeSpec, tls kernel.TLSCert) (boxCon
 }
 
 func (s *SingBox) inboundOptions(ctx context.Context, node *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) (option.Inbound, error) {
+	if err := validateRealityInput(node); err != nil {
+		return option.Inbound{}, err
+	}
 	data, err := json.Marshal(buildInbound(node, users, tls, s.cfg))
 	if err != nil {
 		return option.Inbound{}, fmt.Errorf("marshal inbound: %w", err)
@@ -126,6 +132,10 @@ func (r *boxResources) resolve(ctx context.Context, opts option.Options) error {
 		r.cachePath = path
 	}
 	if r.cachePath != "" {
+		// Use the effective path after custom overrides, including rollback.
+		if err := os.MkdirAll(filepath.Dir(r.cachePath), 0o755); err != nil {
+			return fmt.Errorf("create cache directory: %w", err)
+		}
 		opts.Experimental.CacheFile.Path = r.cachePath
 	}
 	if opts.Experimental == nil {
@@ -271,6 +281,7 @@ func (s *SingBox) prepareBox(cfg boxConfig, node *model.NodeSpec, users []model.
 	})
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
 	if err != nil {
+		tracker.SetUserMap(nil)
 		cancel()
 		return nil, fmt.Errorf("create sing-box instance: %w", err)
 	}
@@ -283,6 +294,7 @@ func (s *SingBox) installBoxLocked(next *preparedBox, node *model.NodeSpec, user
 	s.connTracker, s.runningConfig = next.tracker, next.config
 	s.nodeConfig, s.users, s.tls = node, slices.Clone(users), tls
 	s.resetSlotsLocked(next.inbound)
+	next.tracker.packetRules = next.instance.Router().Rules()
 	next.tracker.suspended.Store(false)
 	go next.tracker.runIdleJanitor(next.ctx)
 }
@@ -318,6 +330,7 @@ func (s *SingBox) restoreBoxLocked() error {
 		return err
 	}
 	if err := restored.instance.Start(); err != nil {
+		restored.tracker.SetUserMap(nil)
 		restored.cancel()
 		return err
 	}
@@ -335,6 +348,7 @@ func (s *SingBox) replaceBoxLocked(cfg boxConfig, node *model.NodeSpec, users []
 	}
 	if err = s.releaseDrainingResourcesLocked(next.config.resources); err != nil {
 		next.instance.Close()
+		next.tracker.SetUserMap(nil)
 		next.cancel()
 		return fmt.Errorf("release draining resources: %w", err)
 	}
@@ -359,6 +373,7 @@ func (s *SingBox) replaceBoxLocked(cfg boxConfig, node *model.NodeSpec, users []
 	}
 	if err != nil {
 		next.instance.Close()
+		next.tracker.SetUserMap(nil)
 		next.cancel()
 		var restoreErr error
 		switch {
@@ -400,7 +415,7 @@ func (s *SingBox) replaceBoxLocked(cfg boxConfig, node *model.NodeSpec, users []
 // Close the full scope so the cache flusher finishes before bbolt releases
 // its lock. Never advertise a running box if a restoration itself fails.
 func (s *SingBox) closeCurrentLocked() error {
-	s.connTracker.suspended.Store(true)
+	s.connTracker.suspend()
 	err := s.box.Close()
 	s.cancel()
 	s.connTracker.SetUserMap(nil)
@@ -432,6 +447,16 @@ type drainingBox struct {
 	closeErr  error
 }
 
+// Called under s.mu. A time-limited Stop can leave a slow recycler
+// registered, so subsequent Stop or resource handoff must be idempotent.
+func (d *drainingBox) requestRetirement() {
+	select {
+	case <-d.retire:
+	default:
+		close(d.retire)
+	}
+}
+
 // A→B→A may need A's resources before its normal drain timeout. The recycler
 // alone owns Close. It signals completion before taking s.mu to unregister.
 func (s *SingBox) releaseDrainingResourcesLocked(resources boxResources) error {
@@ -444,7 +469,7 @@ func (s *SingBox) releaseDrainingResourcesLocked(resources boxResources) error {
 			}
 			continue
 		}
-		close(d.retire)
+		d.requestRetirement()
 		<-d.closed
 		delete(s.draining, tracker)
 		if d.closeErr != nil {
@@ -468,7 +493,7 @@ drain:
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	d.tracker.suspended.Store(true)
+	d.tracker.suspend()
 	d.closeErr = oldBox.Close()
 	oldCancel()
 	d.tracker.SetUserMap(nil)

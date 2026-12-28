@@ -46,7 +46,7 @@ func TestQUICUserUpdatesKeepRemainingUsersConnections(t *testing.T) {
 			if err := reservation.Close(); err != nil {
 				t.Fatal(err)
 			}
-			node := &model.NodeSpec{NodeID: 7, Protocol: protocol, ServerPort: port, ServerName: "hy2.test"}
+			node := &model.NodeSpec{ListenIP: "127.0.0.1", NodeID: 7, Protocol: protocol, ServerPort: port, ServerName: "hy2.test"}
 			server := New(config.KernelConfig{
 				LogLevel: "none", IdleTimeout: -1,
 				// Only the test permits loopback echo destinations.

@@ -78,7 +78,7 @@ func installUsers(ld *LimitDispatcher, users ...model.UserSpec) {
 func installNodeUsers(ld *LimitDispatcher, node *model.NodeSpec, users ...model.UserSpec) {
 	credentialOf := credentialFor(node)
 	ld.setCredentialFunc(credentialOf)
-	ld.UpdateLimits(dispatcherUserSet(users, credentialOf, false))
+	ld.installUsers(dispatcherUserSet(users, credentialOf, false))
 }
 
 // linkInterrupted reports whether the link's uplink pipe was torn down.

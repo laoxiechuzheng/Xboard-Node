@@ -1,7 +1,9 @@
 package tracker
 
 import (
+	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestProcess_InitialTraffic(t *testing.T) {
@@ -257,5 +259,147 @@ func TestTrafficAccumulation(t *testing.T) {
 	// Total: 100+200+50 = 350 upload, 200+300+100 = 600 download
 	if flushed[1] != [2]int64{350, 600} {
 		t.Errorf("accumulated: got %v, want [350,600]", flushed[1])
+	}
+}
+
+func TestAliveChannelsSnapshotAndRetry(t *testing.T) {
+	tr := New()
+	for _, ch := range []AliveChannel{ChannelREST, ChannelWS} {
+		if data, seq := tr.FlushAliveIPsFor(ch); data != nil || seq != 0 {
+			t.Fatalf("empty initial channel %d: %v, %v", ch, data, seq)
+		}
+	}
+
+	tr.Process(nil, map[int]map[string]bool{1: {"1.2.3.4": true}}, 1)
+	first, seq := tr.FlushAliveIPsFor(ChannelREST)
+	ws, wsSeq := tr.FlushAliveIPsFor(ChannelWS)
+	if seq == 0 || wsSeq == 0 || len(first[1]) != 1 || len(ws[1]) != 1 {
+		t.Fatalf("missing first report: REST=%v WS=%v", first, ws)
+	}
+	ws[1][0] = "modified"
+	delete(ws, 1)
+	tr.MarkAliveRetry(ChannelREST, seq)
+	if data, _ := tr.FlushAliveIPsFor(ChannelWS); data != nil {
+		t.Fatalf("REST retry leaked to WS: %v", data)
+	}
+	retry, next := tr.FlushAliveIPsFor(ChannelREST)
+	if next <= seq || len(retry[1]) != 1 || retry[1][0] != "1.2.3.4" {
+		t.Fatalf("unchanged REST retry = %v, seq=%d", retry, next)
+	}
+	tr.MarkAliveRetry(ChannelREST, seq)
+	if data, _ := tr.FlushAliveIPsFor(ChannelREST); data != nil {
+		t.Fatalf("late failure superseded new report: %v", data)
+	}
+	tr.MarkAliveRetry(ChannelREST, next)
+	tr.Process(nil, nil, 0)
+	for _, ch := range []AliveChannel{ChannelREST, ChannelWS} {
+		data, seq := tr.FlushAliveIPsFor(ch)
+		if data == nil || len(data) != 0 || seq == 0 {
+			t.Fatalf("channel %d did not clear devices: %v", ch, data)
+		}
+		tr.MarkAliveRetry(ch, seq)
+		if data, _ := tr.FlushAliveIPsFor(ch); data == nil || len(data) != 0 {
+			t.Fatalf("channel %d dropped empty retry", ch)
+		}
+		tr.alive[ch].lastSentAt = time.Now().Add(-time.Hour)
+		if data, _ := tr.FlushAliveIPsFor(ch); data != nil {
+			t.Fatalf("unexpected empty keepalive for channel %d", ch)
+		}
+		if data, _ := tr.ForceAliveIPsFor(ch); data == nil || len(data) != 0 {
+			t.Fatalf("missing forced empty for channel %d", ch)
+		}
+	}
+	if len(first[1]) != 1 || first[1][0] != "1.2.3.4" {
+		t.Fatalf("later flush mutated first result: %v", first)
+	}
+}
+
+func TestAliveKeepaliveIsPerChannel(t *testing.T) {
+	tr := New()
+	tr.Process(nil, map[int]map[string]bool{1: {"1.2.3.4": true}}, 1)
+	for _, ch := range []AliveChannel{ChannelREST, ChannelWS} {
+		tr.FlushAliveIPsFor(ch)
+	}
+	for _, ch := range []AliveChannel{ChannelREST, ChannelWS} {
+		tr.alive[ch].lastSentAt = time.Now().Add(-180 * time.Second)
+		data, seq := tr.FlushAliveIPsFor(ch)
+		if seq != 2 || len(data[1]) != 1 {
+			t.Fatalf("missing keepalive for %d: %v, seq=%d", ch, data, seq)
+		}
+		for _, other := range []AliveChannel{ChannelREST, ChannelWS} {
+			if data, _ := tr.FlushAliveIPsFor(other); data != nil {
+				t.Fatalf("extra report for %d: %v", other, data)
+			}
+		}
+	}
+}
+
+func TestConcurrentAliveSerialization(t *testing.T) {
+	tr := New()
+	tr.Process(nil, map[int]map[string]bool{1: {"1.2.3.4": true}}, 1)
+	first, _ := tr.FlushAliveIPsFor(ChannelREST)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			b, err := json.Marshal(first)
+			if err != nil || string(b) != `{"1":["1.2.3.4"]}` {
+				t.Errorf("initial snapshot changed: %s (%v)", b, err)
+				return
+			}
+		}
+	}()
+	for i := range 200 {
+		tr.Process(nil, map[int]map[string]bool{i: {"2.3.4.5": true}}, 1)
+		tr.FlushAliveIPsFor(ChannelWS)
+		tr.FlushAliveIPsFor(ChannelREST)
+	}
+	<-done
+}
+
+func TestProcessSampleIntervalAndRetirement(t *testing.T) {
+	tr := New()
+	now := time.Now()
+	tr.processAt(now, map[int][2]int64{1: {300, 700}}, nil, 0)
+	if tr.InboundSpeed() != 0 || tr.OutboundSpeed() != 0 {
+		t.Fatal("first sample must only establish speed baseline")
+	}
+	tr.processAt(now.Add(20*time.Second), map[int][2]int64{1: {500, 780}}, nil, 0)
+	if tr.InboundSpeed() != 4 || tr.OutboundSpeed() != 10 {
+		t.Fatalf("20s sample speeds in=%d out=%d", tr.InboundSpeed(), tr.OutboundSpeed())
+	}
+	tr.processAt(now.Add(20*time.Second+time.Millisecond), map[int][2]int64{1: {504, 782}}, nil, 0)
+	if tr.InboundSpeed() != 0 || tr.OutboundSpeed() != 0 {
+		t.Fatal("sub-100ms sample must not inflate speed")
+	}
+	for range 10 {
+		tr.Process(nil, nil, 0)
+	}
+	tr.Process(nil, map[int]map[string]bool{1: {"1.2.3.4": true}}, 1)
+	for range 10 {
+		tr.Process(nil, nil, 0)
+	}
+	if _, ok := tr.lastSeen[1]; !ok {
+		t.Fatal("live IP did not reset retirement window")
+	}
+	tr.Process(nil, nil, 0)
+	if len(tr.lastSeen) != 0 || len(tr.missed) != 0 {
+		t.Fatalf("offline baseline leaked: %v %v", tr.lastSeen, tr.missed)
+	}
+	tr.Process(map[int][2]int64{1: {600, 800}}, nil, 0)
+	if got := tr.FlushTraffic()[1]; got != [2]int64{1104, 1582} {
+		t.Fatalf("retirement lost traffic: %v", got)
+	}
+}
+
+func TestExplicitRetirementResetsBaselineBeforeLargeReentry(t *testing.T) {
+	tr := New()
+	tr.Process(map[int][2]int64{7: {100, 200}}, nil, 0)
+	// sing-box emits a final zero after collecting the last cumulative
+	// sample. The next grant may already exceed both prior counters.
+	tr.Process(map[int][2]int64{7: {}}, nil, 0)
+	tr.Process(map[int][2]int64{7: {350, 420}}, nil, 0)
+	if got := tr.FlushTraffic()[7]; got != [2]int64{450, 620} {
+		t.Fatalf("traffic across retirement = %v, want [450, 620]", got)
 	}
 }

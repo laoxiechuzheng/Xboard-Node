@@ -2,10 +2,12 @@ package tracker
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -13,12 +15,31 @@ import (
 // snapshot is an immutable point-in-time view of tracker state.
 // It is swapped atomically so readers never block writers.
 type snapshot struct {
-	traffic   map[int][2]int64        // userID → [upload, download] delta
+	aliveHash func() string           // computed at most once, shared by both channels
 	aliveIPs  map[int]map[string]bool // userID → set of source IPs
 	online    map[int]int             // userID → distinct IP count
 	connCount int
 	inSpeed   int64
 	outSpeed  int64
+}
+
+// AliveChannel identifies a reporting destination with its own deduplication
+// and retry state. Neither channel can acknowledge a report for the other.
+type AliveChannel uint8
+
+const (
+	ChannelREST AliveChannel = iota
+	ChannelWS
+	aliveChannels
+)
+
+type aliveReportState struct {
+	mu          sync.Mutex
+	lastHash    string
+	wasNonEmpty bool
+	lastSentAt  time.Time
+	seq         uint64
+	dirty       bool
 }
 
 // Tracker computes per-user traffic deltas from cumulative counters
@@ -29,11 +50,8 @@ type snapshot struct {
 // Tracker computes deltas against the previous cycle's values — O(users),
 // not O(connections).
 //
-// Thread safety: Process() acquires mu to update internal state, then
-// atomically publishes a new snapshot. All read methods (Flush*,
-// CurrentOnline, LogStats, *Speed) read the snapshot lock-free.
-// This eliminates contention between the 10s Process tick and the 60s
-// flush/push tick.
+// Process publishes immutable snapshots. Reporting and traffic accounting
+// use independent locks, so serializing IPs does not delay accounting.
 type Tracker struct {
 	mu sync.Mutex
 
@@ -49,25 +67,22 @@ type Tracker struct {
 	// Readers load this pointer without any lock.
 	live atomic.Pointer[snapshot]
 
-	// aliveIPsBuf is a reusable buffer for FlushAliveIPs output.
-	// Avoids allocating a new map+slice every 60s.
-	aliveIPsBuf map[int][]string
-
-	// lastAliveIPsHash detects changes to avoid duplicate reports.
-	lastAliveIPsHash string
+	alive        [aliveChannels]aliveReportState
+	lastSampleAt time.Time
+	missed       map[int]uint8
 }
 
 func New() *Tracker {
 	t := &Tracker{
 		lastSeen:       make(map[int][2]int64),
 		pendingTraffic: make(map[int][2]int64),
-		aliveIPsBuf:    make(map[int][]string),
+		missed:         make(map[int]uint8),
 	}
 	// Publish initial empty snapshot.
 	t.live.Store(&snapshot{
-		traffic:  make(map[int][2]int64),
-		aliveIPs: make(map[int]map[string]bool),
-		online:   make(map[int]int),
+		aliveHash: func() string { return "" },
+		aliveIPs:  make(map[int]map[string]bool),
+		online:    make(map[int]int),
 	})
 	return t
 }
@@ -75,13 +90,17 @@ func New() *Tracker {
 // Process computes per-user traffic deltas from cumulative kernel counters.
 // Also stores alive IPs and connection count. O(users).
 //
-// This is the only writer to lastSeen and pendingTraffic.
+// This is the only writer to lastSeen.
 // After computing deltas, it publishes a new snapshot for lock-free reads.
 func (t *Tracker) Process(
 	cumTraffic map[int][2]int64,
 	kernelAliveIPs map[int]map[string]bool,
 	connCount int,
 ) {
+	t.processAt(time.Now(), cumTraffic, kernelAliveIPs, connCount)
+}
+
+func (t *Tracker) processAt(now time.Time, cumTraffic map[int][2]int64, kernelAliveIPs map[int]map[string]bool, connCount int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -113,6 +132,29 @@ func (t *Tracker) Process(
 		}
 	}
 
+	// Only retire a baseline after both cumulative counters and live IPs
+	// have been absent. Already accrued traffic must remain reportable.
+	for uid := range t.lastSeen {
+		_, counted := cumTraffic[uid]
+		_, live := kernelAliveIPs[uid]
+		if counted || live {
+			delete(t.missed, uid)
+			continue
+		}
+		t.missed[uid]++
+		if t.missed[uid] > 10 {
+			delete(t.lastSeen, uid)
+			delete(t.missed, uid)
+		}
+	}
+
+	var inSpeed, outSpeed int64
+	if elapsed := now.Sub(t.lastSampleAt).Seconds(); !t.lastSampleAt.IsZero() && elapsed >= 0.1 {
+		inSpeed = int64(float64(cycleIn) / elapsed)
+		outSpeed = int64(float64(cycleOut) / elapsed)
+	}
+	t.lastSampleAt = now
+
 	// Compute online from alive IPs.
 	online := make(map[int]int, len(kernelAliveIPs))
 	for uid, ips := range kernelAliveIPs {
@@ -121,17 +163,16 @@ func (t *Tracker) Process(
 
 	// Publish new snapshot (readers will see this atomically).
 	t.live.Store(&snapshot{
-		traffic:   copyTrafficMap(t.pendingTraffic),
+		aliveHash: sync.OnceValue(func() string { return calcAliveIPsHash(kernelAliveIPs) }),
 		aliveIPs:  kernelAliveIPs, // kernel provides fresh copy each tick
 		online:    online,
 		connCount: connCount,
-		inSpeed:   cycleIn,
-		outSpeed:  cycleOut,
+		inSpeed:   inSpeed,
+		outSpeed:  outSpeed,
 	})
 }
 
 // FlushTraffic returns accumulated per-user traffic and resets the pending buffer.
-// Lock-free: reads from live snapshot, then acquires mu only to drain.
 func (t *Tracker) FlushTraffic() map[int][2]int64 {
 	t.mu.Lock()
 	data := t.pendingTraffic
@@ -159,52 +200,60 @@ func (t *Tracker) HasTraffic() bool {
 	return len(t.pendingTraffic) > 0
 }
 
-// FlushAliveIPs returns per-user alive IPs.
-// Reuses internal buffer. Returns nil if unchanged.
+// FlushAliveIPs keeps the original single-channel REST API.
 func (t *Tracker) FlushAliveIPs() map[int][]string {
-	s := t.live.Load()
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	// Calculate hash of current aliveIPs
-	currentHash := calcAliveIPsHash(s.aliveIPs)
-
-	// If no changes, return nil to avoid duplicate reporting
-	if currentHash == t.lastAliveIPsHash {
-		return nil
-	}
-
-	t.lastAliveIPsHash = currentHash
-
-	// Clear old buffer entries.
-	for k := range t.aliveIPsBuf {
-		delete(t.aliveIPsBuf, k)
-	}
-
-	// Fill buffer from snapshot.
-	for uid, ips := range s.aliveIPs {
-		buf := t.aliveIPsBuf[uid]
-		if buf == nil {
-			buf = make([]string, 0, len(ips))
-		}
-		buf = buf[:0]
-		for ip := range ips {
-			buf = append(buf, ip)
-		}
-		t.aliveIPsBuf[uid] = buf
-	}
-
-	return t.aliveIPsBuf
+	data, _ := t.FlushAliveIPsFor(ChannelREST)
+	return data
 }
 
-// SnapshotAliveIPs returns a fresh copy of the current per-user alive IPs,
-// regardless of whether they changed since the last flush. Unlike
-// FlushAliveIPs it never updates the dedup hash, so it can be used to force a
-// full report after WS reconnect (the panel clears node devices on disconnect
-// and needs a new snapshot even when the local set is unchanged).
-func (t *Tracker) SnapshotAliveIPs() map[int][]string {
+// FlushAliveIPsFor returns nil only when no report is due. A non-nil empty
+// map explicitly clears a previously reported set of devices.
+func (t *Tracker) FlushAliveIPsFor(ch AliveChannel) (map[int][]string, uint64) {
+	return t.flushAliveIPs(ch, false)
+}
+
+// ForceAliveIPsFor publishes even an unchanged or empty snapshot on reconnect.
+func (t *Tracker) ForceAliveIPsFor(ch AliveChannel) (map[int][]string, uint64) {
+	return t.flushAliveIPs(ch, true)
+}
+
+func (t *Tracker) flushAliveIPs(ch AliveChannel, force bool) (map[int][]string, uint64) {
+	state := &t.alive[ch]
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
 	s := t.live.Load()
+	hash := s.aliveHash()
+	nonEmpty := len(s.aliveIPs) > 0
+	now := time.Now()
+	keepAlive := nonEmpty && now.Sub(state.lastSentAt) >= 180*time.Second
+	if !force && !state.dirty && !keepAlive && nonEmpty == state.wasNonEmpty && hash == state.lastHash {
+		return nil, 0
+	}
+	state.seq++
+	state.lastHash, state.wasNonEmpty, state.lastSentAt = hash, nonEmpty, now
+	state.dirty = false
+	return s.copyAliveIPs(), state.seq
+}
+
+// MarkAliveRetry retries only the latest report, using live data at the next
+// flush. An older failure must never restore disconnected IPs or supersede a
+// newer report. Sequence zero represents a skipped report.
+func (t *Tracker) MarkAliveRetry(ch AliveChannel, seq uint64) {
+	state := &t.alive[ch]
+	state.mu.Lock()
+	if seq != 0 && seq == state.seq {
+		state.dirty = true
+	}
+	state.mu.Unlock()
+}
+
+// SnapshotAliveIPs returns a caller-owned copy without affecting deduplication.
+func (t *Tracker) SnapshotAliveIPs() map[int][]string {
+	return t.live.Load().copyAliveIPs()
+}
+
+func (s *snapshot) copyAliveIPs() map[int][]string {
 	out := make(map[int][]string, len(s.aliveIPs))
 	for uid, ips := range s.aliveIPs {
 		list := make([]string, 0, len(ips))
@@ -240,10 +289,14 @@ func calcAliveIPsHash(aliveIPs map[int]map[string]bool) string {
 		}
 		sort.Strings(ipList)
 
-		// Write user ID and IPs to hash
-		h.Write([]byte{byte(uid >> 24), byte(uid >> 16), byte(uid >> 8), byte(uid)})
+		// Frame variable-length addresses so adjacent IPs cannot collide.
+		var header [16]byte
+		binary.BigEndian.PutUint64(header[:8], uint64(uid))
+		binary.BigEndian.PutUint64(header[8:], uint64(len(ipList)))
+		h.Write(header[:])
 		for _, ip := range ipList {
 			h.Write([]byte(ip))
+			h.Write([]byte{0})
 		}
 	}
 
@@ -259,31 +312,6 @@ func (t *Tracker) CurrentOnline() map[int]int {
 		cp[k] = v
 	}
 	return cp
-}
-
-// RestoreAliveIPs merges alive IPs back in (used when push to panel fails).
-// Note: this operates on the buffer, which will be overwritten next Process().
-func (t *Tracker) RestoreAliveIPs(data map[int][]string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for uid, ipList := range data {
-		ips := t.aliveIPsBuf[uid]
-		if ips == nil {
-			ips = make([]string, 0, len(ipList))
-		}
-		// Use map for O(n) dedup instead of O(n²) linear search
-		existMap := make(map[string]struct{}, len(ips)+len(ipList))
-		for _, existing := range ips {
-			existMap[existing] = struct{}{}
-		}
-		for _, ip := range ipList {
-			if _, exists := existMap[ip]; !exists {
-				ips = append(ips, ip)
-				existMap[ip] = struct{}{}
-			}
-		}
-		t.aliveIPsBuf[uid] = ips
-	}
 }
 
 // LogStats logs current tracking statistics.
@@ -308,20 +336,11 @@ func (t *Tracker) TotalConnections() int64 {
 // InboundSpeed returns the last observed inbound (download) speed in bytes/second.
 // Lock-free: reads from live snapshot.
 func (t *Tracker) InboundSpeed() int64 {
-	return t.live.Load().inSpeed / 10
+	return t.live.Load().inSpeed
 }
 
 // OutboundSpeed returns the last observed outbound (upload) speed in bytes/second.
 // Lock-free: reads from live snapshot.
 func (t *Tracker) OutboundSpeed() int64 {
-	return t.live.Load().outSpeed / 10
-}
-
-// copyTrafficMap creates a shallow copy of the traffic map.
-func copyTrafficMap(src map[int][2]int64) map[int][2]int64 {
-	dst := make(map[int][2]int64, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
+	return t.live.Load().outSpeed
 }

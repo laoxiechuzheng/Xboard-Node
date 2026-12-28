@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
+	"net"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +22,7 @@ import (
 
 // WSEvent types
 const (
+	WSEventSyncUserKick  = "sync.user.kick"
 	WSEventSyncConfig    = "sync.config"
 	WSEventSyncUsers     = "sync.users"
 	WSEventSyncUserDelta = "sync.user.delta"
@@ -28,7 +33,13 @@ const (
 
 // WSEvent is a parsed data event delivered to the service layer.
 type WSEvent struct {
+	ConfigErr *ConfigDecodeError
+	// IsCurrent is captured per connection and checked again after translation.
+	// Manual kicks are ordered commands and carry no snapshot guard.
+	IsCurrent   func() bool
 	Type        string
+	UserID      int
+	UUID        string
 	Config      *NodeConfig
 	Users       []User
 	DeltaAction string // "add" or "remove" (only for sync.user.delta)
@@ -44,7 +55,10 @@ type WSEvent struct {
 
 // WSStatusChange notifies the service when WS connectivity changes.
 type WSStatusChange struct {
-	Connected bool
+	NeedsResync      bool
+	NeedsRediscovery bool
+	NodeID           int
+	Connected        bool
 }
 
 // wsMessage is the JSON envelope for all WS messages.
@@ -88,6 +102,11 @@ type syncNodesPayload struct {
 
 // WSClientConfig holds WebSocket client tuning options.
 type WSClientConfig struct {
+	InstanceID       string
+	Hostname         string
+	AgentVersion     string
+	CoreType         string
+	CoreVersion      string
 	StatusInterval   time.Duration
 	HandshakeTimeout time.Duration
 	ReadTimeout      time.Duration
@@ -96,24 +115,29 @@ type WSClientConfig struct {
 	MachineID        int
 }
 
+// A session is published only after authentication. Its channel is never
+// closed: concurrent senders may still hold the previous session.
+type wsSession struct {
+	writeCh chan wsMessage
+}
+
 // WSClient connects to the panel's Workerman WS server using native WebSocket.
 // Authentication is done via query parameters (token + node_id) during the
 // WebSocket handshake — no separate auth step needed.
 type WSClient struct {
-	wsURL    string // base WS URL, e.g. ws://panel.example.com:8076
-	token    string
-	nodeID   int
-	onEvent  func(WSEvent)
-	onStatus func(WSStatusChange)
-	onPing   func() map[string]interface{}
+	wsURL       string // base WS URL, e.g. ws://panel.example.com:8076
+	token       string
+	nodeID      int
+	onEvent     func(WSEvent)
+	onStatus    func(WSStatusChange)
+	onPing      func() map[string]interface{}
+	onStatusAck func(uint64)
+	sampling    atomic.Bool
 
 	cfg WSClientConfig
 
-	connected atomic.Bool
-
-	// writeCh allows sending messages from outside the connect loop.
-	// It is set in connect() and cleared on disconnect.
-	writeCh chan wsMessage
+	session   atomic.Pointer[wsSession]
+	activeGen atomic.Uint64
 
 	// Device reports are coalesced per node (latest wins) instead of being
 	// dropped when the write path is busy. The connect loop drains pending
@@ -135,23 +159,29 @@ type pendingDevice struct {
 // token and nodeID are used for authentication via query parameters.
 func NewWSClient(wsURL string, token string, nodeID int, cfg WSClientConfig, onEvent func(WSEvent), onStatus func(WSStatusChange), onPing func() map[string]interface{}) *WSClient {
 	// Apply defaults
-	if cfg.StatusInterval == 0 {
+	if cfg.StatusInterval <= 0 {
 		cfg.StatusInterval = 10 * time.Second
 	}
-	if cfg.HandshakeTimeout == 0 {
+	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 15 * time.Second
 	}
-	if cfg.ReadTimeout == 0 {
+	if cfg.ReadTimeout <= 0 {
 		// The panel pings every ~55s. Two missed pings means the read side is
 		// half-open and should be torn down for reconnect.
 		cfg.ReadTimeout = 150 * time.Second
 	}
-	if cfg.BackoffInitial == 0 {
+	if cfg.BackoffInitial <= 0 {
 		cfg.BackoffInitial = time.Second
 	}
-	if cfg.BackoffMax == 0 {
+	if cfg.BackoffMax <= 0 {
 		cfg.BackoffMax = 60 * time.Second
 	}
+	const maxInterval = 24 * time.Hour
+	cfg.StatusInterval = min(maxInterval, max(cfg.StatusInterval, time.Second))
+	cfg.HandshakeTimeout = min(cfg.HandshakeTimeout, maxInterval)
+	cfg.ReadTimeout = min(cfg.ReadTimeout, maxInterval)
+	cfg.BackoffMax = min(cfg.BackoffMax, maxInterval)
+	cfg.BackoffInitial = min(cfg.BackoffInitial, cfg.BackoffMax)
 	return &WSClient{
 		wsURL:    wsURL,
 		token:    token,
@@ -163,7 +193,33 @@ func NewWSClient(wsURL string, token string, nodeID int, cfg WSClientConfig, onE
 	}
 }
 
-func (w *WSClient) IsConnected() bool { return w.connected.Load() }
+func (w *WSClient) IsConnected() bool { return w.session.Load() != nil }
+
+// SetStatusAck installs a confirmation callback before Run. A status sample
+// only advances the rejection cursor after a successful wire write.
+func (w *WSClient) SetStatusAck(fn func(uint64)) { w.onStatusAck = fn }
+
+// SetIdentity is called before Run starts, once the kernel is available.
+func (w *WSClient) SetIdentity(instanceID, hostname, agentVersion, coreType, coreVersion string) {
+	w.cfg.InstanceID, w.cfg.Hostname, w.cfg.AgentVersion = instanceID, hostname, agentVersion
+	w.cfg.CoreType, w.cfg.CoreVersion = coreType, coreVersion
+}
+
+func redactURLString(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Opaque != "" {
+		return "[REDACTED]"
+	}
+	u.User, u.Fragment = nil, ""
+	q := u.Query()
+	for key := range q {
+		if sensitiveQueryKey(key) {
+			q.Set(key, "[REDACTED]")
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
 
 func (w *WSClient) notifyStatus(connected bool) {
 	if w.onStatus != nil {
@@ -178,7 +234,7 @@ func (w *WSClient) Run(ctx context.Context) {
 		start := time.Now()
 		err := w.connect(ctx)
 
-		wasConnected := w.connected.Swap(false)
+		wasConnected := w.session.Swap(nil) != nil
 		if wasConnected {
 			w.notifyStatus(false)
 		}
@@ -202,7 +258,10 @@ func (w *WSClient) Run(ctx context.Context) {
 		}
 
 		// Apply exponential backoff with jitter to prevent thundering herd.
-		jitter := time.Duration(rand.Int63n(int64(backoff / 5)))
+		var jitter time.Duration
+		if bound := int64(backoff / 5); bound > 0 {
+			jitter = time.Duration(rand.Int63n(bound))
+		}
 		wait := backoff + jitter
 
 		timer := time.NewTimer(wait)
@@ -221,7 +280,7 @@ func (w *WSClient) Run(ctx context.Context) {
 func (w *WSClient) connect(ctx context.Context) error {
 	u, err := url.Parse(w.wsURL)
 	if err != nil {
-		return fmt.Errorf("parse ws url: %w", err)
+		return fmt.Errorf("parse ws url: %w", sanitizeHTTPError(err))
 	}
 	q := u.Query()
 	q.Set("token", w.token)
@@ -230,18 +289,56 @@ func (w *WSClient) connect(ctx context.Context) error {
 	} else {
 		q.Set("node_id", strconv.Itoa(w.nodeID))
 	}
+	q.Set("instance_id", w.cfg.InstanceID)
+	hostname := []rune(w.cfg.Hostname)
+	q.Set("hostname", string(hostname[:min(len(hostname), 64)]))
+	q.Set("ver", w.cfg.AgentVersion)
+	q.Set("core", w.cfg.CoreType)
+	q.Set("core_ver", w.cfg.CoreVersion)
 	u.RawQuery = q.Encode()
 
-	nlog.Core().Debug("ws connecting", "url", u.String())
+	nlog.Core().Debug("ws connecting", "url", redactURLString(u.String()))
 
+	// Gorilla uses DialContext for TCP but reads the Upgrade response with
+	// a deadline. Bind cancellation to the parent context until DialContext
+	// returns; its internal handshake timeout context is cancelled on success.
+	var stopUpgrade func() bool
 	dialer := websocket.Dialer{
 		HandshakeTimeout: w.cfg.HandshakeTimeout,
+		NetDialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			raw, err := (&net.Dialer{}).DialContext(dialCtx, network, addr)
+			if err == nil {
+				stopUpgrade = context.AfterFunc(ctx, func() { raw.Close() })
+			}
+			return raw, err
+		},
 	}
 	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
+	if stopUpgrade != nil {
+		stopUpgrade()
+	}
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return fmt.Errorf("dial: %w", sanitizeHTTPError(err))
 	}
 	defer conn.Close()
+
+	// Also cover cancellation while reading auth or blocked in a write.
+	// WriteControl and net.Conn deadline changes are safe concurrently with
+	// the synchronous reader. Do not race gorilla's regular writer methods.
+	finished := make(chan struct{})
+	defer close(finished)
+	stopClose := context.AfterFunc(ctx, func() {
+		timeout := time.NewTimer(2 * time.Second)
+		defer timeout.Stop()
+		conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(500*time.Millisecond))
+		conn.UnderlyingConn().SetReadDeadline(time.Now().Add(time.Second))
+		select {
+		case <-timeout.C:
+			conn.Close()
+		case <-finished:
+		}
+	})
+	defer stopClose()
 
 	conn.SetReadLimit(10 << 20) // 10MB max message size
 
@@ -274,40 +371,30 @@ func (w *WSClient) connect(ctx context.Context) error {
 	// Read first message — expect auth.success or error
 	var firstMsg wsMessage
 	if err := conn.ReadJSON(&firstMsg); err != nil {
-		return fmt.Errorf("read auth response: %w", err)
+		return fmt.Errorf("read auth response: %w", sanitizeHTTPError(err))
 	}
-	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "data", string(firstMsg.Data))
+	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "node_id", w.nodeID, "bytes", len(firstMsg.Data))
 
 	if firstMsg.Event == "error" {
-		var errData struct {
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal(firstMsg.Data, &errData); err != nil {
-			return fmt.Errorf("auth failed (unable to parse error: %v)", err)
-		}
-		return fmt.Errorf("auth failed: %s", errData.Message)
+		// Auth errors may echo credentials.
+		return fmt.Errorf("ws authentication failed")
 	}
 
-	if firstMsg.Event != "auth.success" {
-		// It might be a data event already (server pushed sync before auth.success)
-		// Process it and continue
-		w.connected.Store(true)
-		w.notifyStatus(true)
-		w.handleMessage(firstMsg)
-	} else {
-		w.connected.Store(true)
-		w.notifyStatus(true)
-	}
-
-	// Ping interval: send pong responses to server pings.
-	// We also use this timer to trigger periodic status pushes.
-	reportTicker := time.NewTicker(w.cfg.StatusInterval)
-	defer reportTicker.Stop()
-
-	// writeCh decouples data collection from network I/O.
+	// A failed writer can leave its synchronous reader in a slow callback.
+	// Fence the session before reconnecting, including events already queued.
+	connGen := w.activeGen.Add(1)
+	defer w.activeGen.CompareAndSwap(connGen, connGen+1)
+	current := func() bool { return ctx.Err() == nil && w.activeGen.Load() == connGen }
 	writeCh := make(chan wsMessage, 16)
-	w.writeCh = writeCh
-	defer func() { w.writeCh = nil }()
+	w.session.Store(&wsSession{writeCh: writeCh})
+	w.notifyStatus(true)
+	if firstMsg.Event != "auth.success" {
+		// Legacy panels may send a data event before auth.success.
+		w.handleSessionMessage(firstMsg, current)
+	}
+	reportTicker := time.NewTicker(max(w.cfg.StatusInterval, time.Second))
+	defer reportTicker.Stop()
+	var pendingStatus <-chan map[string]any
 
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
@@ -327,8 +414,8 @@ func (w *WSClient) connect(ctx context.Context) error {
 				}
 				return
 			}
-			nlog.Core().Debug("ws recv", "event", msg.Event, "data", string(msg.Data))
-			w.handleMessage(msg)
+			nlog.Core().Debug("ws recv", "event", msg.Event, "node_id", w.nodeID, "bytes", len(msg.Data))
+			w.handleSessionMessage(msg, current)
 			if msg.Event == "ping" {
 				select {
 				case writeCh <- wsMessage{Event: "pong"}:
@@ -342,37 +429,43 @@ func (w *WSClient) connect(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			conn.WriteMessage(websocket.CloseMessage,
-				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-			<-done
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				conn.Close()
+			}
 			return nil
 
 		case err := <-errCh:
-			return fmt.Errorf("read: %w", err)
+			return fmt.Errorf("read: %w", sanitizeHTTPError(err))
 
 		case <-reportTicker.C:
-			// Send periodic node.status via WebSocket
-			if w.onPing != nil {
-				msg := wsMessage{Event: "node.status"}
-				if stats := w.onPing(); stats != nil {
-					data, _ := json.Marshal(stats)
-					msg.Data = data
-					msg.Timestamp = time.Now().Unix()
-				}
-				select {
-				case writeCh <- msg:
-				default:
-					nlog.Core().Warn("ws write channel full, skipping status push (network slow?)")
-				}
+			// At most one pending sample. Slow collection cannot hold the socket
+			// open on shutdown or enqueue a second frame against the same cursor.
+			if pendingStatus == nil && w.onPing != nil && w.sampling.CompareAndSwap(false, true) {
+				ready := make(chan map[string]any, 1)
+				pendingStatus = ready
+				go func() {
+					defer w.sampling.Store(false)
+					ready <- w.onPing()
+				}()
+			}
+		case stats := <-pendingStatus:
+			pendingStatus = nil
+			if ctx.Err() != nil || stats == nil {
+				continue
+			}
+			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := w.writeStatus(stats, conn.WriteJSON); err != nil {
+				return fmt.Errorf("write status: %w", sanitizeHTTPError(err))
 			}
 
 		case msg := <-writeCh:
 			// Perform the actual network write asynchronously in this loop.
-			nlog.Core().Debug("ws send", "event", msg.Event, "data", string(msg.Data))
+			nlog.Core().Debug("ws send", "event", msg.Event, "node_id", w.nodeID, "bytes", len(msg.Data))
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(msg); err != nil {
-				return fmt.Errorf("write: %w", err)
+				return fmt.Errorf("write: %w", sanitizeHTTPError(err))
 			}
 
 		case <-devWake:
@@ -385,64 +478,83 @@ func (w *WSClient) connect(ctx context.Context) error {
 				if pd == nil {
 					break
 				}
-				nlog.Core().Debug("ws send", "event", pd.msg.Event, "data", string(pd.msg.Data))
+				nlog.Core().Debug("ws send", "event", pd.msg.Event, "node_id", w.nodeID, "bytes", len(pd.msg.Data))
 				conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				if err := conn.WriteJSON(pd.msg); err != nil {
 					w.restorePendingDevice(pd)
-					return fmt.Errorf("write device report: %w", err)
+					return fmt.Errorf("write device report: %w", sanitizeHTTPError(err))
 				}
 			}
 		}
 	}
 }
 
+func (w *WSClient) writeStatus(stats map[string]any, write func(any) error) error {
+	data, err := json.Marshal(stats)
+	if err != nil {
+		return err
+	}
+	msg := wsMessage{Event: "node.status", Data: data, Timestamp: time.Now().Unix()}
+	nlog.Core().Debug("ws send", "event", msg.Event, "node_id", w.nodeID, "bytes", len(msg.Data))
+	if err := write(msg); err != nil {
+		return err
+	}
+	if total, ok := stats["policy_rejected_total"].(uint64); ok && w.onStatusAck != nil {
+		w.onStatusAck(total)
+	}
+	return nil
+}
+
 func (w *WSClient) handleMessage(msg wsMessage) {
+	w.handleSessionMessage(msg, nil)
+}
+
+func (w *WSClient) handleSessionMessage(msg wsMessage, current func() bool) {
 	switch msg.Event {
 	case "ping":
-		// Server ping — handled by the pong timer reset above
 		nlog.Core().Debug("ws received ping")
-
 	case "auth.success":
 		nlog.Core().Debug("ws auth confirmed")
-
-	case WSEventSyncConfig:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncUsers:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncUserDelta:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncDevices:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncNodes:
-		w.handleDataEvent(msg)
-
+	case WSEventSyncUserKick:
+		w.handleDataEvent(msg, nil)
+	case WSEventSyncConfig, WSEventSyncUsers, WSEventSyncUserDelta, WSEventSyncDevices, WSEventSyncNodes:
+		w.handleDataEvent(msg, current)
 	default:
 		nlog.Core().Debug("ws unknown event", "event", msg.Event)
 	}
 }
 
-// usersFieldIsList reports whether a users payload's "users" value is a JSON
-// array, or missing/null (the decoders handle those). The weak decoder turns
-// an object into a list - {} into an empty one, which would clear every user
-// - so anything else is rejected before decoding.
-func usersFieldIsList(data []byte) bool {
-	var shape struct {
-		Users json.RawMessage `json:"users"`
+// A malformed snapshot needs a new pull, not an empty authorization list.
+// The service coalesces these notifications without blocking the reader.
+func (w *WSClient) requestResync(nodeID int, rediscover bool) {
+	if w.onStatus != nil {
+		w.onStatus(WSStatusChange{Connected: w.IsConnected(), NeedsResync: true, NeedsRediscovery: rediscover, NodeID: nodeID})
 	}
-	if err := json.Unmarshal(data, &shape); err != nil {
-		return true // let the decoder report it
-	}
-	users := bytes.TrimSpace(shape.Users)
-	return len(users) == 0 || bytes.Equal(users, []byte("null")) || users[0] == '['
 }
 
-func (w *WSClient) handleDataEvent(msg wsMessage) {
-	var event WSEvent
-	event.Type = msg.Event
+// Keep numeric strings from legacy WS panels, but reject booleans, fractional
+// IDs and malformed rows before weak decoding can coerce them into users.
+func validRowFields(raw map[string]any, field string, requireUUID bool) bool {
+	rows, ok := raw[field].([]any)
+	if !ok {
+		return false
+	}
+	for _, value := range rows {
+		row, _ := value.(map[string]any)
+		if !normalizeWireID(row, "id") {
+			return false
+		}
+		if requireUUID {
+			if uuid, ok := row["uuid"].(string); !ok || strings.TrimSpace(uuid) == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (w *WSClient) handleDataEvent(msg wsMessage, current func() bool) {
+	event := WSEvent{Type: msg.Event, IsCurrent: current}
 
 	// Helper to unmarshal and decode with weak Typing
 	decodeData := func(data []byte, target interface{}) error {
@@ -450,81 +562,120 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		if err := json.Unmarshal(data, &raw); err != nil {
 			return err
 		}
+		if !normalizeWireID(raw, "node_id") {
+			return fmt.Errorf("invalid node ID")
+		}
+		switch target.(type) {
+		case *syncUsersPayload, *syncUserDeltaPayload:
+			// Keep the destination for a targeted retry even when a bad row
+			// prevents the full decoder from filling out its result.
+			switch id := raw["node_id"].(type) {
+			case float64:
+				event.NodeID = int(id)
+			case int:
+				event.NodeID = id
+			}
+			if !validRowFields(raw, "users", msg.Event == WSEventSyncUsers || raw["action"] != "remove") {
+				return fmt.Errorf("invalid users")
+			}
+		case *syncNodesPayload:
+			if !validRowFields(raw, "nodes", false) {
+				return fmt.Errorf("invalid nodes")
+			}
+		}
 		return decodeWeakRaw(raw, target)
 	}
 
 	switch msg.Event {
-	case WSEventSyncConfig:
-		nlog.Core().Debug("ws sync config event received")
-		var p syncConfigPayload
-		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode config payload", "error", err)
+	case WSEventSyncUserKick:
+		var p struct {
+			UUID   string          `json:"uuid"`
+			UserID int             `json:"user_id"`
+			NodeID json.RawMessage `json:"node_id"`
+		}
+		if err := json.Unmarshal(msg.Data, &p); err != nil || p.UserID <= 0 || strings.TrimSpace(p.UUID) == "" {
+			nlog.Core().Warn("ws: invalid kick payload")
 			return
 		}
-		if p.Config.Protocol == "" {
-			nlog.Core().Warn("ws: config payload missing protocol")
+		if len(p.NodeID) > 0 {
+			if err := json.Unmarshal(p.NodeID, &event.NodeID); err != nil || event.NodeID <= 0 {
+				return
+			}
+		} else if w.cfg.MachineID > 0 {
 			return
-		}
-		if p.NodeID > 0 {
-			event.NodeID = p.NodeID
-		} else if p.Config.NodeID > 0 {
-			event.NodeID = p.Config.NodeID
-		} else if w.cfg.MachineID <= 0 && w.nodeID > 0 {
+		} else {
 			event.NodeID = w.nodeID
 		}
-		// Config consumers must use the same identity as machine event routing.
-		p.Config.NodeID = event.NodeID
-		event.Config = &p.Config
+		if w.cfg.MachineID <= 0 && w.nodeID > 0 && event.NodeID != w.nodeID {
+			return
+		}
+		event.UserID, event.UUID = p.UserID, strings.TrimSpace(p.UUID)
+
+	case WSEventSyncConfig:
+		nlog.Core().Debug("ws sync config event received")
+		var envelope map[string]any
+		if json.Unmarshal(msg.Data, &envelope) != nil {
+			return
+		}
+		outerID, ok := configNodeID(envelope)
+		if !ok {
+			return
+		}
+		raw, _ := envelope["config"].(map[string]any)
+		boundID := w.nodeID
+		if w.cfg.MachineID > 0 {
+			boundID = 0
+		}
+		cfg, err := decodeNodeConfig(raw, outerID, boundID)
+		if err != nil {
+			var decodeErr *ConfigDecodeError
+			if !errors.As(err, &decodeErr) || decodeErr.NodeID <= 0 {
+				return
+			}
+			if p := decodeErr.Policy; p != nil && (p.Invalid || p.Enforce) {
+				w.requestResync(decodeErr.NodeID, false)
+				return
+			}
+			event.NodeID, event.ConfigErr = decodeErr.NodeID, decodeErr
+		} else {
+			event.NodeID, event.Config = cfg.NodeID, cfg
+		}
 
 	case WSEventSyncUsers:
 		nlog.Core().Debug("ws sync users event received")
-		if !usersFieldIsList(msg.Data) {
-			nlog.Core().Warn("ws: users payload is not a list")
-			return
-		}
 		var p syncUsersPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode users payload", "error", err)
+			w.requestResync(event.NodeID, false)
 			return
 		}
-		// A missing (or null) "users" key carries no snapshot. An explicit []
-		// is a real full snapshot (e.g. the node lost all its groups) and must
-		// reach the service as a non-nil empty slice so it clears the users.
-		if p.Users == nil {
-			nlog.Core().Warn("ws: users payload missing users")
+		users, err := normalizeUsers(p.Users, false)
+		if err != nil {
+			w.requestResync(event.NodeID, false)
 			return
 		}
-		event.Users = p.Users
+		event.Users = users
 		event.NodeID = p.NodeID
 
 	case WSEventSyncUserDelta:
-		nlog.Core().Debug("ws sync user delta event received")
-		if !usersFieldIsList(msg.Data) {
-			nlog.Core().Warn("ws: user delta payload is not a list")
-			return
-		}
 		var p syncUserDeltaPayload
-		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode user delta payload", "error", err)
+		if err := decodeData(msg.Data, &p); err != nil || (p.Action != "remove" && p.Action != "add") || len(p.Users) == 0 {
+			w.requestResync(event.NodeID, false)
 			return
 		}
-		if p.Action == "" {
-			nlog.Core().Warn("ws: user delta payload missing action")
-			return
-		}
-		if len(p.Users) == 0 {
-			nlog.Core().Warn("ws: user delta payload has no users")
+		users, err := normalizeUsers(p.Users, p.Action == "remove")
+		if err != nil {
+			w.requestResync(event.NodeID, false)
 			return
 		}
 		event.DeltaAction = p.Action
-		event.DeltaUsers = p.Users
+		event.DeltaUsers = users
 		event.NodeID = p.NodeID
 
 	case WSEventSyncDevices:
 		nlog.Core().Debug("ws sync devices event received")
 		var p syncDevicesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode devices payload", "error", err)
+			nlog.Core().Warn("ws: cannot decode devices payload")
 			return
 		}
 		event.DeviceUsers = p.Users
@@ -534,13 +685,20 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		nlog.Core().Info("ws sync nodes event received (machine node list changed)")
 		var p syncNodesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode nodes payload", "error", err)
+			w.requestResync(0, true)
 			return
 		}
-		event.Nodes = p.Nodes
+		nodes, err := normalizeMachineNodes(p.Nodes)
+		if err != nil {
+			w.requestResync(0, true)
+			return
+		}
+		event.Nodes = nodes
 	}
 
-	w.onEvent(event)
+	if current == nil || current() {
+		w.onEvent(event)
+	}
 }
 
 // SendDeviceReport sends local device snapshot to panel via WS.
@@ -551,8 +709,17 @@ func (w *WSClient) SendDeviceReport(devices map[int][]string) {
 // SendDeviceReportForNode sends a device report tagged with a specific node_id.
 // nodeID == 0 omits the field (legacy single-node mode).
 func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string) {
-	if !w.connected.Load() {
-		return
+	w.TrySendDeviceReportForNode(nodeID, devices)
+}
+
+func (w *WSClient) TrySendDeviceReport(devices map[int][]string) bool {
+	return w.TrySendDeviceReportForNode(0, devices)
+}
+
+// A successful enqueue hands retry responsibility to the coalescing queue.
+func (w *WSClient) TrySendDeviceReportForNode(nodeID int, devices map[int][]string) bool {
+	if !w.IsConnected() {
+		return false
 	}
 
 	var payload interface{}
@@ -564,7 +731,7 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 
 	d, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return false
 	}
 	msg := wsMessage{
 		Event:     WSEventReportDevices,
@@ -575,6 +742,7 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 	// Coalesce (latest wins) and let the connect loop retry instead of
 	// silently dropping the report under write backpressure.
 	w.enqueueDeviceReport(nodeID, &msg)
+	return true
 }
 
 // enqueueDeviceReport stores the latest pending report for a node and wakes
@@ -626,10 +794,12 @@ func (w *WSClient) restorePendingDevice(pd *pendingDevice) {
 
 // SendNodeStatus sends a node.status event with the given node_id (machine mode).
 func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
-	if !w.connected.Load() || stats == nil {
+	session := w.session.Load()
+	if session == nil || stats == nil {
 		return
 	}
 	if nodeID > 0 {
+		stats = maps.Clone(stats)
 		stats["node_id"] = nodeID
 	}
 	data, _ := json.Marshal(stats)
@@ -639,7 +809,7 @@ func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
 		Timestamp: time.Now().Unix(),
 	}
 	select {
-	case w.writeCh <- msg:
+	case session.writeCh <- msg:
 	default:
 		nlog.Core().Warn("ws write channel full, skipping node status")
 	}
@@ -647,18 +817,19 @@ func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
 
 // SendRaw sends a raw message to the panel via WebSocket.
 func (w *WSClient) SendRaw(event string, data json.RawMessage) {
-	if !w.connected.Load() {
+	session := w.session.Load()
+	if session == nil {
 		return
 	}
 
 	msg := wsMessage{
 		Event:     event,
-		Data:      data,
+		Data:      bytes.Clone(data),
 		Timestamp: time.Now().Unix(),
 	}
 
 	select {
-	case w.writeCh <- msg:
+	case session.writeCh <- msg:
 	default:
 		nlog.Core().Warn("ws write channel full, skipping raw message", "event", event)
 	}

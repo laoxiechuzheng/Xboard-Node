@@ -94,6 +94,16 @@ var _ kernel.Kernel = (*SingBox)(nil)
 
 func (s *SingBox) Name() string { return "sing-box" }
 
+// SetDeviceGateFunc publishes one policy for current and draining trackers.
+// A nil callback restores the existing local device-limit lookup.
+func (s *SingBox) SetDeviceGateFunc(fn func(uuid string) (limit int, hardCapMode bool, onReject func())) {
+	if fn == nil {
+		s.accounts.deviceGate.Store(nil)
+		return
+	}
+	s.accounts.deviceGate.Store(&fn)
+}
+
 func (s *SingBox) Capabilities() kernel.Capabilities {
 	return kernel.Capabilities{
 		PerUserSpeedLimit:    true,
@@ -160,7 +170,13 @@ func (s *SingBox) Reload(node *model.NodeSpec, users []model.UserSpec, tls kerne
 		if err != nil {
 			return fmt.Errorf("parse options: %w", err)
 		}
-		if err := s.box.Router().UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
+		s.connTracker.packetMu.Lock()
+		err = s.box.Router().UpdateRules(opts.Route.Rules, opts.Route.RuleSet)
+		if err == nil {
+			s.connTracker.packetRules = s.box.Router().Rules()
+		}
+		s.connTracker.packetMu.Unlock()
+		if err != nil {
 			return fmt.Errorf("update rules: %w", err)
 		}
 		s.runningConfig.core = cfg.core
@@ -177,7 +193,28 @@ func (s *SingBox) Reload(node *model.NodeSpec, users []model.UserSpec, tls kerne
 func (s *SingBox) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	deadline := time.Now().Add(drainTimeout + time.Second)
 	s.stop()
+
+	// A failed replacement can leave only draining generations. Recyclers
+	// own Close and signal completion before taking s.mu. Wake them all
+	// before joining, without starting another drain timeout per instance.
+	for tracker, d := range s.draining {
+		tracker.suspended.Store(true)
+		d.requestRetirement()
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for tracker, d := range s.draining {
+		select {
+		case <-d.closed:
+			delete(s.draining, tracker)
+		case <-timer.C:
+			nlog.Core().Warn("singbox: timed out waiting for draining boxes", "boxes", len(s.draining), "pending", s.accounts.copies.Load())
+			return
+		}
+	}
+	s.accounts.waitCopies(deadline)
 }
 
 func (s *SingBox) stop() {

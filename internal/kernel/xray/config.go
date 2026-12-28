@@ -430,16 +430,12 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 	}
 	base["settings"] = M{"clients": clients}
 
-	applyStreamSettings(base, nc, tc)
-
-	// Trojan requires TLS or Reality to be enabled.
-	// If the panel didn't explicitly set TLS=1 or TLS=2, but we have certs,
-	// we should enable a default TLS config to ensure the inbound can start.
-	ss, _ := base["streamSettings"].(M)
-	if security, ok := ss["security"].(string); !ok || (security != "tls" && security != "reality") {
-		nc.TLS = 1 // Force internal state to trigger TLS build in applyStreamSettings
-		applyStreamSettings(base, nc, tc)
+	// Default Trojan to TLS without mutating the panel hash input.
+	local := *nc
+	if local.TLS != 2 {
+		local.TLS = 1
 	}
+	applyStreamSettings(base, &local, tc)
 
 	return base
 }
@@ -460,7 +456,7 @@ var ss2022Methods = map[string]ss2022Config{
 // cipher's key size. ok is false when cipher is not a 2022 cipher. Both the
 // config (buildShadowsocks) and hitless additions (toMemoryUser) use it.
 func ss2022UserKey(cipher, uuid string) (key string, ok bool) {
-	method, ok := ss2022Methods[cipher]
+	method, ok := ss2022Methods[strings.ToLower(cipher)]
 	if !ok {
 		return "", false
 	}
@@ -470,7 +466,7 @@ func ss2022UserKey(cipher, uuid string) (key string, ok bool) {
 }
 
 func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
-	_, isSS2022 := ss2022Methods[nc.Cipher]
+	_, isSS2022 := ss2022Methods[strings.ToLower(nc.Cipher)]
 
 	clients := make([]M, 0, len(users))
 
@@ -696,8 +692,7 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 				// xray rejects [] for fields that expect objects (e.g. sockopt, tlsSettings).
 				// Recursively strip empty arrays from the extra map before passing to xray.
 				if m, ok := v.(map[string]interface{}); ok && len(m) > 0 {
-					sanitizeEmptyArrays(m)
-					xhttpSettings["extra"] = m
+					xhttpSettings["extra"] = sanitizeEmptyArrays(m)
 				}
 			}
 		}
@@ -826,6 +821,8 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 			"fc00::/7",
 			"fe80::/10",
 			"::1/128",
+			"0.0.0.0/8",
+			"::/128",
 		},
 		"outboundTag": "block",
 	})
@@ -963,16 +960,29 @@ func copyStrings(src []string) []string {
 // sanitizeEmptyArrays recursively removes empty slices from a map.
 // PHP encodes empty objects as [] instead of {}; xray-core rejects []
 // for fields that expect struct types (e.g. sockopt, tlsSettings).
-func sanitizeEmptyArrays(m map[string]interface{}) {
-	for k, v := range m {
-		switch val := v.(type) {
-		case []interface{}:
-			if len(val) == 0 {
-				delete(m, k)
-			}
-		case map[string]interface{}:
-			sanitizeEmptyArrays(val)
+func sanitizeEmptyArrays(m M) M {
+	out := make(M, len(m))
+	for key, value := range m {
+		if list, ok := value.([]any); ok && len(list) == 0 {
+			continue
 		}
+		out[key] = copyExtra(value)
+	}
+	return out
+}
+
+func copyExtra(value any) any {
+	switch v := value.(type) {
+	case M:
+		return sanitizeEmptyArrays(v)
+	case []any:
+		items := make([]any, len(v))
+		for i, item := range v {
+			items[i] = copyExtra(item)
+		}
+		return items
+	default:
+		return value
 	}
 }
 

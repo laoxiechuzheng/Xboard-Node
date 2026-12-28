@@ -2,9 +2,10 @@ package singbox
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"maps"
 	"net"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -73,7 +74,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		cfg["experimental"] = M{
 			"cache_file": M{
 				"enabled": true,
-				"path":    filepath.Join(kcfg.ConfigDir, "cache.db"),
+				"path":    config.SingBoxCachePath(kcfg.ConfigDir, nc.NodeID, kcfg.InstanceID),
 			},
 		}
 	}
@@ -185,8 +186,13 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 				"fc00::/7",
 				"fe80::/10",
 				"::1/128",
+				"::/128",
 			},
 		},
+		// Legacy UoT routes a UDP session with the placeholder 0.0.0.0:0
+		// before it reads a destination. Block all real target ports.
+		M{"outbound": "block", "network": "tcp", "ip_cidr": []string{"0.0.0.0/8"}},
+		M{"outbound": "block", "network": "udp", "ip_cidr": []string{"0.0.0.0/8"}, "port_range": []string{"1:65535"}},
 	)
 
 	for _, pr := range panelRoutes {
@@ -355,7 +361,7 @@ func copyStrings(src []string) []string {
 	return out
 }
 
-func mergeCustomSingbox(cfg M, custom M) {
+func mergeCustomSingbox(cfg M, custom M, kcfg config.KernelConfig, nodeID int) {
 	if custom == nil {
 		return
 	}
@@ -367,6 +373,17 @@ func mergeCustomSingbox(cfg M, custom M) {
 
 	// experimental — custom replaces
 	if v, ok := custom["experimental"]; ok {
+		// A custom experimental section still replaces the generated one,
+		// including explicit cache disablement. Pin an omitted cache path
+		// without mutating the custom configuration used in the reload hash.
+		section, _ := v.(M)
+		cache, _ := section["cache_file"].(M)
+		if cache["enabled"] == true && (cache["path"] == nil || cache["path"] == "") {
+			section, cache = maps.Clone(section), maps.Clone(cache)
+			cache["path"] = config.SingBoxCachePath(kcfg.ConfigDir, nodeID, kcfg.InstanceID)
+			section["cache_file"] = cache
+			v = section
+		}
 		cfg["experimental"] = v
 	}
 
@@ -434,9 +451,15 @@ func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
 // keep compiling.
 func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, kcfgs ...config.KernelConfig) M {
 	protocol := inboundProtocol(nc)
+	listen := nc.ListenIP
+	// The panel sends 0.0.0.0 as its default. Preserve the historical
+	// dual-stack listener there, but honor standalone IPv4-only binds.
+	if listen == "" || (nc.NodeID > 0 && listen == "0.0.0.0") {
+		listen = "::"
+	}
 	base := M{
 		"tag":         protocol + "-in",
-		"listen":      "::",
+		"listen":      listen,
 		"listen_port": nc.ServerPort,
 	}
 
@@ -939,6 +962,80 @@ func buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
 	return t
 }
 
+// Validate before rendering and before rebuilding an inbound from a saved
+// configuration. The pinned REALITY server hex-decodes into [8]byte before
+// checking the decoded length. Never pass it an oversized or malformed ID.
+func validateRealityInput(nc *model.NodeSpec) error {
+	if nc.TLS != 2 || (nc.Protocol != "vless" && nc.Protocol != "trojan") {
+		return nil
+	}
+	// Match the renderer's case-insensitive mapstructure keys. Validate every
+	// occurrence so case aliases cannot bypass checks through map iteration.
+	for name, raw := range nc.TLSSettings {
+		// PHP serializes these omitted optional fields as null. The renderer
+		// already defaults a nil port to 443 and leaves a nil short ID out.
+		if raw == nil && (strings.EqualFold(name, "server_port") || strings.EqualFold(name, "short_id")) {
+			continue
+		}
+		switch {
+		case strings.EqualFold(name, "short_id"):
+			switch ids := raw.(type) {
+			case string:
+				if err := validateRealityShortID(ids, 0); err != nil {
+					return err
+				}
+			case []string:
+				for i, id := range ids {
+					if err := validateRealityShortID(id, i); err != nil {
+						return err
+					}
+				}
+			case []any:
+				for i, id := range ids {
+					if err := validateRealityShortID(id, i); err != nil {
+						return err
+					}
+				}
+			default:
+				return fmt.Errorf("invalid REALITY tls_settings.short_id[0]")
+			}
+		case strings.EqualFold(name, "server_port"):
+			if _, err := realityPort(raw); err != nil {
+				return err
+			}
+		case strings.EqualFold(name, "dest"), strings.EqualFold(name, "server_name"):
+			if target, ok := raw.(string); ok && strings.Contains(target, ":") && net.ParseIP(target) == nil {
+				_, port, err := net.SplitHostPort(target)
+				if err != nil {
+					return fmt.Errorf("invalid REALITY tls_settings.server_port")
+				}
+				if _, err = realityPort(port); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateRealityShortID(value any, index int) error {
+	id, ok := value.(string)
+	if ok && len(id) <= 16 {
+		if _, err := hex.DecodeString(id); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid REALITY tls_settings.short_id[%d]", index)
+}
+
+func realityPort(value any) (int, error) {
+	port, err := strconv.ParseUint(fmt.Sprint(value), 10, 16)
+	if err != nil || port == 0 {
+		return 0, fmt.Errorf("invalid REALITY tls_settings.server_port")
+	}
+	return int(port), nil
+}
+
 func buildRealityConfig(nc *model.NodeSpec) M {
 	tls := M{"enabled": true}
 	if nc.TLSSettings == nil {
@@ -951,7 +1048,7 @@ func buildRealityConfig(nc *model.NodeSpec) M {
 		ShortID    any    `mapstructure:"short_id"`
 		Dest       string `mapstructure:"dest"`
 		ServerName string `mapstructure:"server_name"`
-		ServerPort int    `mapstructure:"server_port"`
+		ServerPort any    `mapstructure:"server_port"`
 	}
 
 	decoderConfig := &mapstructure.DecoderConfig{
@@ -986,13 +1083,11 @@ func buildRealityConfig(nc *model.NodeSpec) M {
 
 	if dest != "" {
 		handshake := M{"server": dest, "server_port": 443}
-		if parts := strings.SplitN(dest, ":", 2); len(parts) == 2 {
-			handshake["server"] = parts[0]
-			if p, err := strconv.Atoi(parts[1]); err == nil {
-				handshake["server_port"] = p
-			}
-		} else if settings.ServerPort > 0 {
-			handshake["server_port"] = settings.ServerPort
+		if host, port, err := net.SplitHostPort(dest); err == nil {
+			handshake["server"] = host
+			handshake["server_port"], _ = realityPort(port)
+		} else if settings.ServerPort != nil {
+			handshake["server_port"], _ = realityPort(settings.ServerPort)
 		}
 		reality["handshake"] = handshake
 	}

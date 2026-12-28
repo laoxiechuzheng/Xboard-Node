@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/crypto/hkdf"
@@ -34,8 +35,16 @@ type sharedClientHello struct {
 // transcript as the pinned REALITY library, then replay it unmodified into the
 // selected node's original handshake; this is not TLS termination.
 func selectSharedRealityTarget(conn net.Conn, targets map[[8]byte]*sharedRealityLease) (net.Conn, *sharedRealityLease, error) {
+	// Bound the entire fragmented hello, then leave the remaining handshake
+	// to the group's overall watchdog.
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return nil, nil, err
+	}
 	replay, hello, err := readSharedClientHello(conn)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
 		return nil, nil, err
 	}
 	peer, err := ecdh.X25519().NewPublicKey(hello.publicKey)
@@ -49,11 +58,10 @@ func selectSharedRealityTarget(conn net.Conn, targets map[[8]byte]*sharedReality
 		if target.config.PrivateKey == nil || !target.config.ServerNames[hello.serverName] {
 			continue
 		}
-		keyID := sha256.Sum256(target.config.PrivateKey.Bytes())
-		if tried[keyID] {
+		if tried[target.keyID] {
 			continue
 		}
-		tried[keyID] = true
+		tried[target.keyID] = true
 		authKey, err := target.config.PrivateKey.ECDH(peer)
 		if err != nil {
 			continue

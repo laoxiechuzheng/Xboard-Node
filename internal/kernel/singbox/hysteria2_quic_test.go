@@ -56,7 +56,7 @@ func TestHysteria2QUICNativeAudit(t *testing.T) {
 				t.Fatal(err)
 			}
 			capture := &hysteria2AuditCapture{}
-			node := &model.NodeSpec{
+			node := &model.NodeSpec{ListenIP: "127.0.0.1",
 				NodeID: 7, Protocol: tc.protocol, Version: tc.version, ServerPort: port,
 				ServerName: "hy2.test", Obfs: "salamander", ObfsPassword: "test-only-obfs-password",
 			}

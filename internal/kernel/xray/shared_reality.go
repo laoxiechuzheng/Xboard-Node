@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -270,13 +271,6 @@ func (r *sharedRealityRuntime) activeConnections() int {
 	return len(r.connections)
 }
 
-func (r *sharedRealityRuntime) wait(timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for r.pendingWork() > 0 && (timeout <= 0 || time.Now().Before(deadline)) {
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 func (r *sharedRealityRuntime) pendingWork() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -308,8 +302,17 @@ type sharedRealityLease struct {
 	ids      [][8]byte
 	handler  internet.ConnHandler
 	config   *goreality.Config
+	keyID    [32]byte
 	active   bool
 	closed   bool
+}
+
+func newSharedRealityLease(config *goreality.Config) *sharedRealityLease {
+	lease := &sharedRealityLease{config: config}
+	if config.PrivateKey != nil {
+		lease.keyID = sha256.Sum256(config.PrivateKey.Bytes())
+	}
+	return lease
 }
 
 func listenSharedReality(ctx context.Context, address xnet.Address, port xnet.Port, stream *internet.MemoryStreamConfig, handler internet.ConnHandler) (internet.Listener, error) {
@@ -342,7 +345,8 @@ func listenSharedReality(ctx context.Context, address xnet.Address, port xnet.Po
 	}
 	key := net.JoinHostPort(net.ParseIP(listenIP).String(), strconv.Itoa(listenPort))
 	originalKey := net.JoinHostPort(address.IP().String(), strconv.Itoa(int(port)))
-	lease := &sharedRealityLease{key: key, runtime: runtime, handler: handler, config: base.GetREALITYConfig()}
+	lease := newSharedRealityLease(base.GetREALITYConfig())
+	lease.key, lease.runtime, lease.handler = key, runtime, handler
 	lease.config.DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
 	for _, id := range rc.ShortIds {
 		if len(id) != 8 {
@@ -433,7 +437,7 @@ func newSharedRealityGroup(ctx context.Context, key string, direct bool, socket 
 	groupCtx, cancel := context.WithCancel(context.Background())
 	group := &sharedRealityGroup{
 		listener: listener, key: key, direct: direct, members: make(map[*sharedRealityLease]bool),
-		ctx: groupCtx, cancel: cancel, handshakes: make(chan struct{}, 256),
+		ctx: groupCtx, cancel: cancel, handshakes: make(chan struct{}, 512),
 	}
 	sharedRealityGroups[key] = group
 	group.publishLocked()

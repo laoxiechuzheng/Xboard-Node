@@ -65,7 +65,7 @@ func TestAnyTLSForceProxyProtocolTracksRealClient(t *testing.T) {
 				CustomRoute: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}},
 			})
 			user := model.UserSpec{ID: 7, UUID: "aaaaaaaa-1111-2222-3333-444444444444"}
-			err = instance.Start(&model.NodeSpec{Protocol: "anytls", NodeID: 9, ServerPort: port, TLS: 1}, []model.UserSpec{user}, kernel.TLSCert{CertPEM: certificate, KeyPEM: key})
+			err = instance.Start(&model.NodeSpec{ListenIP: "127.0.0.1", Protocol: "anytls", NodeID: 9, ServerPort: port, TLS: 1}, []model.UserSpec{user}, kernel.TLSCert{CertPEM: certificate, KeyPEM: key})
 			if err != nil {
 				t.Fatalf("start AnyTLS kernel: %v", err)
 			}

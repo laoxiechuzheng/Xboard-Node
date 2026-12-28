@@ -163,16 +163,16 @@ func TestWSClient_ConfigNodeIdentity(t *testing.T) {
 	}{
 		{name: "legacy_missing_ids", nodeID: 41, data: `{"config":{"protocol":"vless","server_port":443}}`, wantID: 41},
 		{name: "legacy_zero_ids", nodeID: 41, data: `{"node_id":0,"config":{"node_id":0,"protocol":"vless","server_port":443}}`, wantID: 41},
-		{name: "single_outer_id", nodeID: 41, data: `{"node_id":17,"config":{"protocol":"vless","server_port":443}}`, wantID: 17},
-		{name: "single_nested_id", nodeID: 41, data: `{"config":{"node_id":23,"protocol":"vless","server_port":443}}`, wantID: 23},
+		{name: "single_outer_id", nodeID: 41, data: `{"node_id":17,"config":{"protocol":"vless","server_port":443}}`, wantID: -1},
+		{name: "single_nested_id", nodeID: 41, data: `{"config":{"node_id":23,"protocol":"vless","server_port":443}}`, wantID: -1},
 		{name: "machine_outer_id", machineID: 9, data: `{"node_id":17,"config":{"protocol":"vless","server_port":443}}`, wantID: 17},
 		{name: "machine_nested_id", machineID: 9, data: `{"config":{"node_id":23,"protocol":"vless","server_port":443}}`, wantID: 23},
 		{name: "machine_matching_ids", machineID: 9, data: `{"node_id":17,"config":{"node_id":17,"protocol":"vless","server_port":443}}`, wantID: 17},
-		{name: "machine_conflicting_ids_outer_wins", machineID: 9, data: `{"node_id":17,"config":{"node_id":23,"protocol":"vless","server_port":443}}`, wantID: 17},
-		{name: "single_conflicting_ids_outer_wins", nodeID: 41, data: `{"node_id":17,"config":{"node_id":23,"protocol":"vless","server_port":443}}`, wantID: 17},
+		{name: "machine_conflicting_ids_rejected", machineID: 9, data: `{"node_id":17,"config":{"node_id":23,"protocol":"vless","server_port":443}}`, wantID: -1},
+		{name: "single_conflicting_ids_rejected", nodeID: 41, data: `{"node_id":17,"config":{"node_id":23,"protocol":"vless","server_port":443}}`, wantID: -1},
 		{name: "weakly_typed_outer_id", machineID: 9, data: `{"node_id":"17","config":{"protocol":"vless","server_port":"443"}}`, wantID: 17},
 		{name: "weakly_typed_nested_id", machineID: 9, data: `{"config":{"node_id":"23","protocol":"vless","server_port":443}}`, wantID: 23},
-		{name: "nonpositive_outer_uses_nested", machineID: 9, data: `{"node_id":-1,"config":{"node_id":23,"protocol":"vless","server_port":443}}`, wantID: 23},
+		{name: "negative_outer_rejected", machineID: 9, data: `{"node_id":-1,"config":{"node_id":23,"protocol":"vless","server_port":443}}`, wantID: -1},
 		{name: "machine_missing_ids_remain_unroutable", machineID: 9, data: `{"config":{"protocol":"vless","server_port":443}}`, wantID: 0},
 		{name: "machine_does_not_use_single_node_fallback", nodeID: 41, machineID: 9, data: `{"config":{"protocol":"vless","server_port":443}}`, wantID: 0},
 		{name: "unbound_client_missing_ids", data: `{"config":{"protocol":"vless","server_port":443}}`, wantID: 0},
@@ -184,6 +184,12 @@ func TestWSClient_ConfigNodeIdentity(t *testing.T) {
 				received = append(received, event)
 			}, nil, nil)
 			w.handleMessage(wsMessage{Event: WSEventSyncConfig, Data: json.RawMessage(tt.data)})
+			if tt.wantID < 0 {
+				if len(received) != 0 {
+					t.Fatal("wrong-node configuration delivered")
+				}
+				return
+			}
 			if len(received) != 1 || received[0].Config == nil {
 				t.Fatalf("expected one config event, got %+v", received)
 			}
@@ -314,12 +320,12 @@ func TestWSClient_ConfigUpdatesKeepIndependentSnapshots(t *testing.T) {
 	}, nil, nil)
 	legacy := wsMessage{Event: WSEventSyncConfig, Data: json.RawMessage(`{"config":{"protocol":"vless","server_port":443}}`)}
 	w.handleMessage(legacy)
-	w.handleMessage(wsMessage{Event: WSEventSyncConfig, Data: json.RawMessage(`{"node_id":17,"config":{"protocol":"vless","server_port":8443}}`)})
+	w.handleMessage(wsMessage{Event: WSEventSyncConfig, Data: json.RawMessage(`{"node_id":41,"config":{"protocol":"vless","server_port":8443}}`)})
 	w.handleMessage(legacy)
 	if len(received) != 3 {
 		t.Fatalf("expected three config events, got %d", len(received))
 	}
-	for i, wantID := range []int{41, 17, 41} {
+	for i, wantID := range []int{41, 41, 41} {
 		if received[i].Config == nil {
 			t.Fatalf("event[%d].Config is nil", i)
 		}

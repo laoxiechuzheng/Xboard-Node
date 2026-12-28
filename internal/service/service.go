@@ -5,9 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/rand/v2"
 	"slices"
 	"sort"
@@ -29,9 +29,44 @@ import (
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/tracker"
+	"golang.org/x/time/rate"
 )
 
+type lifecycleContextSetter interface{ SetLifecycleContext(context.Context) }
+type appliedUsersProvider interface{ AppliedUsers() []model.UserSpec }
+
+type speedBucketSetter interface {
+	SetSpeedBucketFuncs(stage func(uid int, uuid string, speedLimit int64) *rate.Limiter, discard func(uid int, uuid string))
+}
+
+type userLimiterRefresher interface{ RefreshUserLimiters() }
+
 type Service struct {
+	vmessOrigin                                      bool
+	limitsNeedCommit                                 bool
+	wsConfigApplied, wsPolicyApplied, wsUsersApplied uint64 // last committed receipts on the service loop
+
+	rejectDevice      func()
+	userDeviceLimits  atomic.Pointer[map[string]int]
+	kernelRunning     atomic.Bool
+	usersRetryPending bool
+	reportMu          sync.Mutex // serializes admission with the shutdown barrier
+	reportsClosed     bool
+	reportCancel      context.CancelFunc // non-nil only for the admitted batch, guarded by reportMu
+	reportDrainTimer  *time.Timer
+	restAliveDue      atomic.Bool
+
+	identity                           nodeIdentity
+	devicePolicy                       atomic.Pointer[model.DeviceLimitPolicy]
+	policyRejectedTotal                atomic.Uint64
+	restReportedTotal, wsReportedTotal atomic.Uint64
+	degraded                           atomic.Bool
+
+	certRetryPending bool
+	kickReport       *time.Timer
+	kickReportCh     <-chan time.Time
+	deviceSendMu     sync.Mutex
+
 	cfg          *config.Config
 	source       controlplane.Source
 	sink         controlplane.Sink
@@ -90,14 +125,20 @@ type Service struct {
 	// userEventMarks records which users each pushed user event touched, for
 	// mergePulledUsers (main goroutine only). Marks a finished pull no longer
 	// needs are trimmed; past maxUserEventMarks the oldest are dropped and
-	// userEventMarksFloor rises to the newest dropped seq, so a pull that
-	// started before it treats every user as touched.
+	// userEventMarksFloor rises to the newest dropped seq. Treat every
+	// user as touched only if the GET did not supersede those marks.
 	userEventMarks      []userEventMark
 	userEventMarksFloor uint64
+	// Old sources have no receipt. Preserve their conservative overflow
+	// fallback even when interleaved with sequenced marks.
+	droppedLegacySeq, droppedReceived uint64
 	// configEventSeq counts pushed configs (sync.config) received by the event
 	// loop, even when unchanged or awaiting retry. An older pull must not
 	// supersede the most recent validated push.
 	configEventSeq atomic.Uint64
+	// Positions in the common push sequence, owned by the service loop.
+	// A reset has no core, and an invalid policy has no policy position.
+	corePushSeq, policyPushSeq uint64
 	// stalePullDiscards counts consecutive pull results that carried stale
 	// data (main goroutine only). Each one schedules a jittered re-pull, up to
 	// maxStalePullRepulls in a row; after that the periodic pull reconciles.
@@ -124,6 +165,10 @@ type Service struct {
 
 // pullResult carries the outcome of an async pull back to the main goroutine.
 type pullResult struct {
+	configReceived, usersReceived uint64
+
+	reset      *controlplane.PolicyReset
+	failed     bool
 	config     *model.NodeSpec
 	users      []model.UserSpec
 	configHash string
@@ -138,9 +183,9 @@ type pullResult struct {
 // userEventMark records the users one pushed user event touched; all marks a
 // full list (sync.users), which touches every user.
 type userEventMark struct {
-	seq uint64
-	ids []int
-	all bool
+	seq, receivedSeq uint64
+	ids              []int
+	all              bool
 }
 
 // maxUserEventMarks bounds userEventMarks while no pull completes.
@@ -244,7 +289,41 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	}
 }
 
-func (s *Service) Run(ctx context.Context) error {
+func (s *Service) Health() (running, wsConnected bool) {
+	s.metricsMu.RLock()
+	ws := s.wsClient
+	s.metricsMu.RUnlock()
+	return s.kernelRunning.Load(), ws != nil && ws.IsConnected()
+}
+
+func (s *Service) Degraded() bool { return s.degraded.Load() }
+
+func (s *Service) Run(ctx context.Context) error { return s.RunSupervised(ctx, nil) }
+
+func tickerInterval(seconds int) time.Duration {
+	return time.Duration(min(86400, max(1, seconds))) * time.Second
+}
+
+// RunSupervised releases the supervisor's admission slot as soon as bootstrap
+// completes, including startup errors. The service owns this generation.
+func (s *Service) RunSupervised(ctx context.Context, initialized func()) error {
+	if initialized != nil {
+		defer func() {
+			if initialized != nil {
+				initialized()
+			}
+		}()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// The loop can be busy in a kernel operation when the generation is
+	// cancelled. Start the report drain independently of that operation.
+	stopDrain := context.AfterFunc(ctx, s.closeReportAdmission)
+	defer stopDrain()
+	if setter, ok := s.kernel.(lifecycleContextSetter); ok {
+		setter.SetLifecycleContext(ctx)
+	}
+	s.initIdentity()
 	if s.auditClient != nil {
 		defer s.auditClient.Close()
 	}
@@ -254,29 +333,35 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	defer s.cert.Stop()
 
-	// Handshake: get WS config + initial data in one call
-	if err := s.initialSetup(ctx); err != nil {
-		return fmt.Errorf("initial setup: %w", err)
-	}
 	kernelStopped := false
 	defer func() {
 		if !kernelStopped {
-			s.kernel.Stop()
+			s.stopKernel()
+		}
+		if s.kickReport != nil {
+			s.kickReport.Stop()
 		}
 	}()
+	if err := s.initialSetup(ctx); err != nil {
+		return fmt.Errorf("initial setup: %w", err)
+	}
+	if initialized != nil {
+		initialized()
+		initialized = nil
+	}
 
 	// Set up tickers
-	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
-	pushInterval := time.Duration(math.Max(float64(s.pushInterval), 5)) * time.Second
-	pullInterval := time.Duration(s.pullInterval) * time.Second
+	trackTicker := time.NewTicker(tickerInterval(s.cfg.Node.TrackInterval))
+	pushInterval := tickerInterval(max(s.pushInterval, 5))
+	pullInterval := tickerInterval(s.pullInterval)
 	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
-	deviceReportTicker := time.NewTicker(time.Duration(s.cfg.Node.DeviceReportInterval) * time.Second)
+	deviceReportTicker := time.NewTicker(tickerInterval(s.cfg.Node.DeviceReportInterval))
 
 	// WS discovery: when in REST-only mode, periodically re-handshake to check
 	// if WS has been enabled. When WS is disconnected for too long, re-check
 	// if it's still available.
-	wsDiscoveryTicker := time.NewTicker(time.Duration(s.cfg.WS.DiscoveryInterval) * time.Second)
+	wsDiscoveryTicker := time.NewTicker(tickerInterval(s.cfg.WS.DiscoveryInterval))
 
 	defer trackTicker.Stop()
 	defer reportTicker.Stop()
@@ -284,18 +369,27 @@ func (s *Service) Run(ctx context.Context) error {
 	defer deviceReportTicker.Stop()
 	defer wsDiscoveryTicker.Stop()
 
+	// A WS bootstrap may first try to bind after Run has entered the event
+	// loop. Recheck broken starts even if panel polling is set to 30 minutes.
+	retryTicker := time.NewTicker(time.Minute)
+	defer retryTicker.Stop()
+
 	s.startWSClient(ctx)
 
 	for {
 		select {
 		case <-ctx.Done():
-			if s.sharedRealityBillingEnabled() {
-				s.kernel.Stop()
+			s.closeReportAdmission()
+			if s.stoppedLedgerAvailable() {
+				s.stopKernel()
 				kernelStopped = true
-				// Shared Xray retains its final cumulative ledger after draining.
+				// Drain the kernel and the in-flight HTTP request concurrently. A failed
+				// report must restore its batch before the last sample and flush.
+				s.pushWG.Wait()
+				// Drain before taking the final cumulative sample.
 				traffic, aliveIPs, connCount, err := s.kernel.GetUserTraffic(context.Background())
 				if err != nil {
-					nlog.Core().Warn("failed to collect final shared REALITY traffic", "error", err)
+					nlog.Core().Warn("failed to collect final traffic", "error", err)
 				} else {
 					s.tracker.Process(traffic, aliveIPs, connCount)
 				}
@@ -307,8 +401,13 @@ func (s *Service) Run(ctx context.Context) error {
 			s.trackAndEnforce(ctx)
 
 		case <-reportTicker.C:
-			s.pushReportAsync()
+			s.pushReportAsyncContext(ctx)
 
+		case <-s.kickReportCh:
+			s.kickReportCh = nil
+			// Sample on the service loop so a pre-kick sample cannot overwrite it.
+			s.trackAndEnforce(ctx)
+			s.sendDeviceReportForce(ctx)
 		case <-deviceReportTicker.C:
 			s.reportDevices()
 
@@ -321,6 +420,14 @@ func (s *Service) Run(ctx context.Context) error {
 		case result := <-s.pullResults:
 			s.applyPullResult(ctx, result)
 
+		case <-retryTicker.C:
+			if (s.Degraded() || s.usersRetryPending) && s.source.SupportsPolling() {
+				if s.Degraded() || s.configRetryPending {
+					s.invalidateConfigCache()
+				}
+				s.invalidateUserCache()
+				s.resyncViaAPIAsync(ctx)
+			}
 		case <-wsDiscoveryTicker.C:
 			s.wsDiscovery(ctx)
 
@@ -336,16 +443,15 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
-// wireKernelCallbacks registers the speed-limit lookup unconditionally and
-// the device-limit lookup only when enforcement is enabled. Device IPs are
-// always tracked and reported to the panel; with enforcement disabled
-// (default) an over-limit user is recorded but never rejected.
+// Bind callbacks once; changing policy only publishes a new snapshot.
 func (s *Service) wireKernelCallbacks() {
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
-	if s.cfg.Kernel.DeviceLimitEnforce {
-		s.kernel.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
+	if setter, ok := s.kernel.(speedBucketSetter); ok {
+		setter.SetSpeedBucketFuncs(s.speedTracker.StageBucket, s.speedTracker.DiscardStagedBucket)
 	}
+	s.wireDeviceGate()
 }
+
 func (s *Service) initialSetup(ctx context.Context) error {
 	// Register kernel callbacks before the push/poll branch.
 	s.wireKernelCallbacks()
@@ -374,7 +480,9 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	}
 
 	if bootstrap.Push != nil {
+		s.metricsMu.Lock()
 		s.wsClient = bootstrap.Push
+		s.metricsMu.Unlock()
 	}
 	s.machineMailbox = bootstrap.Mailbox
 	if s.machineMailbox != nil {
@@ -389,9 +497,19 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		}
 		return fmt.Errorf("initial config is nil")
 	}
-	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config, s.cert.TLSCert()); err != nil {
+	if s.cfg.IsStandalone() {
+		if err := ValidateStandaloneCandidate(bootstrap.Config, s.cfg.Kernel, bootstrap.Users); err != nil {
+			return err
+		}
+	}
+	bootstrap.ResolveEnable(s.rejectPendingEnable)
+	if err := s.validateServiceConfig(bootstrap.Config); err != nil {
+		if p := bootstrap.Config.DeviceLimitPolicy; p == nil || !p.Enforce {
+			s.applyDeviceLimitPolicy(p)
+		}
 		return err
 	}
+	s.applyDeviceLimitPolicy(bootstrap.Config.DeviceLimitPolicy)
 
 	s.metricsMu.Lock()
 	s.lastConfig = bootstrap.Config
@@ -404,6 +522,9 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		"users", len(bootstrap.Users),
 	)
 
+	if _, err := s.applyRemoteOverrides(ctx, bootstrap.Config); err != nil {
+		return fmt.Errorf("initial certificate: %w", err)
+	}
 	if len(bootstrap.Users) == 0 {
 		s.configRetryPending = false
 		s.lastConfigHash = computeConfigHash(bootstrap.Config)
@@ -412,7 +533,6 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		return nil
 	}
 
-	s.applyRemoteOverrides(ctx, bootstrap.Config)
 	if !s.startKernel(bootstrap.Config, bootstrap.Users) {
 		s.configRetryPending = true
 		return fmt.Errorf("start kernel")
@@ -423,9 +543,18 @@ func (s *Service) initialSetup(ctx context.Context) error {
 
 // applyRemoteOverrides updates service-level settings (log level, cert config)
 // from the panel's NodeConfig. Returns true if cert paths changed (kernel restart needed).
-func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) bool {
+func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) (certChanged bool, err error) {
+	defer func() {
+		s.certRetryPending = err != nil
+		if err != nil {
+			s.configRetryPending = true
+			s.degraded.Store(true)
+			s.lastConfigHash = ""
+			s.invalidateConfigCache()
+		}
+	}()
 	if nc == nil {
-		return false
+		return false, nil
 	}
 
 	// Dynamic Log Level (Kernel)
@@ -437,8 +566,11 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 	}
 
 	// Certificate configuration from panel (panel-first: takes precedence over local config)
+	if recovered := s.pendingPanelContent(nc); recovered != nil {
+		return s.applyNodeCert(ctx, recovered, true)
+	}
 	if nc.CertConfig != nil {
-		return s.applyNodeCert(ctx, nc.CertConfig)
+		return s.applyNodeCert(ctx, nc.CertConfig, RequiresCertificate(nc))
 	}
 
 	// Legacy fields (deprecated: prefer cert_config)
@@ -450,22 +582,21 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 		s.cfg.Cert.Domain = nc.Domain
 	}
 
-	return false
+	return false, nil
 }
 
 // applyPanelCert converts a panel CertConfig into the local config format and
 // reconfigures the cert manager. Reports whether cert paths changed.
-func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) bool {
+func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig, required bool) (bool, error) {
 	if newCfg == nil {
-		return false
+		return false, nil
 	}
-	cfgCopy := *newCfg
-	cfgCopy.CertDir = s.cfg.Cert.CertDir
+	cfgCopy := newCfg.WithStorageFrom(s.cfg.Cert)
 
-	changed, err := s.cert.Reconfigure(ctx, cfgCopy)
+	cfgCopy.CertMode = strings.ToLower(strings.TrimSpace(cfgCopy.CertMode))
+	changed, err := s.cert.ReconfigureRequired(ctx, cfgCopy, required)
 	if err != nil {
-		nlog.Core().Error("failed to apply runtime cert config", "mode", cfgCopy.CertMode, "error", err)
-		return false
+		return false, err
 	}
 	s.cfg.Cert = cfgCopy
 	if changed {
@@ -476,7 +607,7 @@ func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) 
 			nlog.Core().Info(msg)
 		}
 	}
-	return changed
+	return changed, nil
 }
 
 // startWSClient starts the push client goroutine if a client is configured.
@@ -484,6 +615,20 @@ func (s *Service) startWSClient(ctx context.Context) {
 	if s.wsClient == nil {
 		return
 	}
+	if client, ok := s.wsClient.(interface{ SetStatusAck(func(uint64)) }); ok {
+		client.SetStatusAck(s.ackWSStatus)
+	}
+	if client, ok := s.wsClient.(interface {
+		SetIdentity(string, string, string, string, string)
+	}); ok {
+		id := s.identity
+		client.SetIdentity(id.instanceID, id.hostname, id.agentVersion, id.coreType, id.coreVersion)
+	}
+	s.metricsMu.Lock()
+	if s.wsDisconnectAt.IsZero() {
+		s.wsDisconnectAt = time.Now()
+	}
+	s.metricsMu.Unlock()
 	wsCtx, wsCancel := context.WithCancel(ctx)
 	s.wsCancel = wsCancel
 	go s.wsClient.Run(wsCtx)
@@ -504,22 +649,60 @@ func (s *Service) markMailboxReadyAndDrain(ctx context.Context) {
 	s.drainMachineMailbox(ctx)
 }
 
+func (s *Service) rejectPendingEnable(enable controlplane.PendingEnable) bool {
+	if enable.Source == nil {
+		return false
+	}
+	if _, err := s.checkServiceConfig(enable.Source); err != nil {
+		nlog.Core().Warn("rejected device policy enable with invalid source config", "error", err)
+		return true
+	}
+	return false
+}
+
 func (s *Service) drainMachineMailbox(ctx context.Context) {
 	if s.machineMailbox == nil {
 		return
 	}
 	state := s.machineMailbox.DrainIfReady()
+	if s.rejectPendingEnable(state.Enable) {
+		if state.ConfigReceived == state.PolicyReceived {
+			state.HasConfig = false
+		}
+		state.Reset, state.PolicyReceived = state.Enable.Disable, state.Enable.DisableReceived
+	} else if state.Enable.Source != nil && state.ConfigReceived != state.PolicyReceived {
+		// An unrelated later core (possibly carrying a malformed policy)
+		// cannot validate or veto this independently checked enable.
+		if s.pushPolicy(state.Policy, state.PolicyReceived, 0) {
+			s.invalidateConfigCache()
+		}
+		state.PolicyReceived = 0
+	}
+	s.applyPushedReset(state.Reset, state.PolicyReceived)
 	// One drain is one batch. Never hot-apply its candidate credentials
 	// separately after a failed config switch.
-	configChanged := state.HasConfig && s.stagePushedConfig(ctx, state.Config)
+	configChanged := false
+	if state.HasConfig {
+		configChanged = s.stagePushedConfig(ctx, state.Config, state.ConfigReceived, state.PolicyReceived, state.PolicyReceived != 0 && state.Reset == nil)
+	} else if state.PolicyReceived != 0 && state.Reset == nil {
+		if s.pushPolicy(state.Policy, state.PolicyReceived, 0) {
+			s.invalidateConfigCache()
+		}
+	}
 	usersChanged := false
 	if state.HasUsers {
 		// The drained list is a full list, but only the users the drained
 		// events named count as touched by a push.
-		s.noteUserEvent(state.TouchedUserIDs, state.TouchedAllUsers)
+		if len(state.UserMarks) == 0 {
+			s.noteUserReceipt(state.TouchedUserIDs, state.TouchedAllUsers, state.UsersReceived)
+		}
+		for _, mark := range state.UserMarks {
+			s.noteUserReceipt(mark.IDs, mark.All, mark.Received)
+		}
+		s.wsUsersApplied = max(s.wsUsersApplied, state.UsersReceived)
 		if !configChanged {
 			s.applyPushedUsers(ctx, state.Users)
-		} else if computeUserHash(state.Users) != s.lastUserHash {
+		} else if s.usersRetryPending || computeUserHash(state.Users) != s.lastUserHash {
 			s.invalidateUserCache()
 			s.updateUserState(state.Users)
 			usersChanged = true
@@ -528,10 +711,15 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	if configChanged {
 		s.applyChanges(ctx, true, usersChanged)
 	}
+	for _, uuid := range state.Kicks {
+		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUserKick, KickUUID: uuid})
+	}
 	if state.HasDevices {
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncDevices, DeviceUsers: state.DeviceUsers})
 	}
 	if state.NeedsReconcile {
+		s.invalidateConfigCache()
+		s.invalidateUserCache()
 		s.requestWSResync(ctx, "machine_mailbox_reconcile")
 	}
 }
@@ -594,10 +782,7 @@ func (s *Service) scheduleDeviceReportAsync(ctx context.Context, maxJitter time.
 }
 
 func (s *Service) wsMetrics() map[string]interface{} {
-	status := monitor.Collect()
-	m := s.buildMetrics(status)
-	m["kernel_status"] = s.kernel.IsRunning()
-	return m
+	return s.buildMetricsFor(monitor.Collect(), &s.wsReportedTotal)
 }
 
 // handleWSStatus reacts to WS connectivity changes.
@@ -606,7 +791,10 @@ func (s *Service) wsMetrics() map[string]interface{} {
 // - On reconnect: clear disconnect timestamp, REST poll to catch missed events.
 func (s *Service) handleWSStatus(ctx context.Context, status controlplane.StatusChange) {
 	if status.NeedsResync {
+		s.invalidateConfigCache()
+		s.invalidateUserCache()
 		s.requestWSResync(ctx, "drop_detected")
+		return
 	}
 	if status.Connected {
 		s.metricsMu.Lock()
@@ -633,6 +821,7 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		}
 		s.metricsMu.Unlock()
 		s.lastWSConnected.Store(false)
+		s.restAliveDue.Store(true)
 		if s.nodeLog != nil {
 			s.nodeLog.Info("ws disconnected")
 		} else {
@@ -662,7 +851,14 @@ func (s *Service) wsDiscovery(ctx context.Context) {
 	if s.wsClient == nil {
 		needsCheck = true
 		nlog.Core().Debug("push discovery: no push client, checking if control plane enabled push")
-	} else if !s.wsDisconnectAt.IsZero() && time.Since(s.wsDisconnectAt) > 10*time.Minute {
+	} else if s.wsClient.IsConnected() {
+		return
+	} else if s.wsDisconnectAt.IsZero() {
+		s.metricsMu.Lock()
+		s.wsDisconnectAt = time.Now()
+		s.metricsMu.Unlock()
+		return
+	} else if time.Since(s.wsDisconnectAt) > 10*time.Minute {
 		needsCheck = true
 		nlog.Core().Debug("push discovery: push disconnected for >10min, re-checking")
 	}
@@ -679,43 +875,71 @@ func (s *Service) wsDiscovery(ctx context.Context) {
 		s.resyncViaAPIAsync(ctx)
 	}
 
-	if pushClient != nil {
-		if s.wsClient == nil {
-			nlog.Core().Info("push discovery: control plane enabled push, creating client")
-			s.metricsMu.Lock()
-			s.wsClient = pushClient
-			s.wsDisconnectAt = time.Time{}
-			s.metricsMu.Unlock()
-			s.startWSClient(ctx)
-		}
-	} else if s.wsClient != nil {
-		nlog.Core().Info("push discovery: control plane disabled push, switching to polling")
-		if s.wsCancel != nil {
-			s.wsCancel()
-		}
-		s.metricsMu.Lock()
-		s.wsClient = nil
-		s.wsDisconnectAt = time.Time{}
-		s.metricsMu.Unlock()
+	if (s.wsClient != nil && s.wsClient.IsConnected()) || (s.wsClient == nil && pushClient == nil) {
+		return
+	}
+	if s.wsCancel != nil {
+		s.wsCancel()
 		s.wsCancel = nil
 	}
+	if s.lastWSConnected.Swap(false) {
+		s.restAliveDue.Store(true)
+	}
+	s.metricsMu.Lock()
+	s.wsClient = pushClient
+	s.wsDisconnectAt = time.Time{}
+
+	s.metricsMu.Unlock()
+	s.startWSClient(ctx)
 }
 
 // stagePushedConfig validates a push before combining it with any users from
 // the same mailbox drain. The hash is committed only on successful application.
-func (s *Service) stagePushedConfig(ctx context.Context, cfg *model.NodeSpec) bool {
+func (s *Service) stagePushedConfig(ctx context.Context, cfg *model.NodeSpec, coreReceived, policyReceived uint64, hasPolicy bool) bool {
 	if cfg == nil {
 		return false
 	}
+	hasPolicy = hasPolicy && (policyReceived == 0 || policyReceived > s.wsPolicyApplied)
+	staleCore := coreReceived != 0 && coreReceived <= s.wsConfigApplied
 	newConfigHash := computeConfigHash(cfg)
-	if newConfigHash == s.lastConfigHash {
-		// Nothing to apply, but the panel has this config now: a pull in
-		// flight may have read a config the panel has since reverted.
-		s.configEventSeq.Add(1)
+	p := cfg.DeviceLimitPolicy
+	enabling := hasPolicy && p != nil && p.Enforce && !p.Invalid
+	// Even when a newer REST response retired only the core, an enable
+	// must pass runtime validation against the exact frame that carried it.
+	changed := !staleCore && newConfigHash != s.lastConfigHash
+	if changed || enabling {
+		origin, err := s.checkServiceConfig(cfg)
+		if err != nil {
+			if hasPolicy && (p == nil || !p.Invalid && !p.Enforce) {
+				s.applyPushedReset(&controlplane.PolicyReset{Policy: p}, policyReceived)
+			}
+			if changed && !s.kernel.IsRunning() {
+				s.degraded.Store(true)
+			}
+			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
+			return false
+		}
+		if changed {
+			s.vmessOrigin = origin
+		}
+	}
+	if staleCore {
+		if hasPolicy && s.pushPolicy(p, policyReceived, 0) {
+			s.invalidateConfigCache()
+		}
 		return false
 	}
-	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), cfg, s.cert.TLSCert()); err != nil {
-		nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
+	if !hasPolicy {
+		cfg = cfg.Clone()
+		cfg.DeviceLimitPolicy = s.devicePolicy.Load()
+	}
+	s.corePushSeq = s.configEventSeq.Add(1)
+	s.wsConfigApplied = max(s.wsConfigApplied, coreReceived)
+	policyChanged := hasPolicy && s.pushPolicy(cfg.DeviceLimitPolicy, policyReceived, s.corePushSeq)
+	if newConfigHash == s.lastConfigHash || (policyChanged && newConfigHash == computeConfigHash(s.lastConfig)) {
+		if policyChanged {
+			s.invalidateConfigCache()
+		}
 		return false
 	}
 	// Initialize nodeLog on first config
@@ -725,29 +949,62 @@ func (s *Service) stagePushedConfig(ctx context.Context, cfg *model.NodeSpec) bo
 	s.metricsMu.Lock()
 	s.lastConfig = cfg
 	s.metricsMu.Unlock()
-	s.configEventSeq.Add(1)
 	// The desired config may differ from the last REST snapshot. Keeping
 	// its ETag would let a panel that returns to that snapshot (ABA, with
 	// the reverse push lost) answer the next reconciliation pull with 304,
 	// leaving this config in place.
 	s.invalidateConfigCache()
-	s.applyRemoteOverrides(ctx, cfg)
+	// Keep the failed candidate for retry and still process same-batch
+	// revocations in applyChanges. Never start it with old certificate material.
+	if _, err := s.applyRemoteOverrides(ctx, cfg); err != nil {
+		nlog.Core().Error("ws certificate rejected, keeping current listener", "error", err)
+	}
 	return true
 }
 
 // handleWSEvent processes data events received via WebSocket
 func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
+	// Current-session checks protect translation. Once queued, an ordered
+	// receipt remains valid across EOF until superseded by a committed baseline.
+	if event.Received == 0 {
+		if event.Type != controlplane.EventSyncUserKick && event.IsCurrent != nil && !event.IsCurrent() {
+			return
+		}
+	} else if event.Type == controlplane.EventSyncUsers || event.Type == controlplane.EventSyncUserDelta {
+		if event.Received <= s.wsUsersApplied {
+			return
+		}
+		before := s.userEventSeq.Load()
+		defer func() {
+			if s.userEventSeq.Load() != before {
+				s.wsUsersApplied = event.Received
+			}
+		}()
+	}
 	switch event.Type {
 	case controlplane.EventSyncConfig:
-		if s.stagePushedConfig(ctx, event.Config) {
+		s.applyPushedReset(event.Reset, event.Received)
+		if s.stagePushedConfig(ctx, event.Config, event.Received, event.Received, event.Reset == nil) {
 			s.applyChanges(ctx, true, false)
 		}
 
+	case controlplane.EventSyncUserKick:
+		if strings.TrimSpace(event.KickUUID) == "" {
+			return
+		}
+		if err := s.kernel.CloseUserConnections(ctx, event.KickUUID); err != nil {
+			nlog.Core().Warn("manual connection close failed", "user_id", event.KickUserID, "error", err)
+		}
+		if s.kickReportCh == nil {
+			// Coalesce a batch of kicks into a single fresh sample 1-3s later.
+			s.kickReport = time.NewTimer(time.Second + time.Duration(rand.Int64N(int64(2*time.Second)+1)))
+			s.kickReportCh = s.kickReport.C
+		}
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
 			return
 		}
-		s.noteUserEvent(nil, true)
+		s.noteUserReceipt(nil, true, event.Received)
 		s.applyPushedUsers(ctx, event.Users)
 
 	case controlplane.EventSyncUserDelta:
@@ -758,7 +1015,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		for i, user := range event.DeltaUsers {
 			ids[i] = user.ID
 		}
-		s.noteUserEvent(ids, false)
+		s.noteUserReceipt(ids, false, event.Received)
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users delta: %s, %d users", event.DeltaAction, len(event.DeltaUsers)))
 		}
@@ -782,7 +1039,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 // applyPushedUsers applies a pushed full user list.
 func (s *Service) applyPushedUsers(ctx context.Context, users []model.UserSpec) {
 	newHash := computeUserHash(users)
-	if newHash == s.lastUserHash {
+	if !s.usersRetryPending && newHash == s.lastUserHash {
 		return
 	}
 	s.invalidateUserCache()
@@ -795,13 +1052,23 @@ func (s *Service) applyPushedUsers(ctx context.Context, users []model.UserSpec) 
 // noteUserEvent counts a pushed user event and, when pulls run, records the
 // users it touched (all for a full list) for mergePulledUsers.
 func (s *Service) noteUserEvent(ids []int, all bool) {
+	s.noteUserReceipt(ids, all, 0)
+}
+
+func (s *Service) noteUserReceipt(ids []int, all bool, received uint64) {
 	seq := s.userEventSeq.Add(1)
 	if s.source == nil || !s.source.SupportsPolling() {
 		return
 	}
-	s.userEventMarks = append(s.userEventMarks, userEventMark{seq: seq, ids: ids, all: all})
+	s.userEventMarks = append(s.userEventMarks, userEventMark{seq: seq, receivedSeq: received, ids: ids, all: all})
 	if over := len(s.userEventMarks) - maxUserEventMarks; over > 0 {
 		s.userEventMarksFloor = s.userEventMarks[over-1].seq
+		for _, mark := range s.userEventMarks[:over] {
+			if mark.receivedSeq == 0 {
+				s.droppedLegacySeq = mark.seq
+			}
+			s.droppedReceived = max(s.droppedReceived, mark.receivedSeq)
+		}
 		s.userEventMarks = append([]userEventMark(nil), s.userEventMarks[over:]...)
 	}
 }
@@ -818,28 +1085,20 @@ func (s *Service) trimUserEventMarks(seq uint64) {
 	}
 }
 
-// mergePulledUsers reconciles a pulled user list with the pushed user events
-// handled since the pull started at seq since. The pulled entry of a user
-// those events touched may predate them, so the local entry wins for that
-// user; every other user takes the pulled entry, which was read after all
-// earlier events. A user whose push was lost is therefore repaired by the
-// first pull during which no event touches that user, however busy the
-// other users are, and an event that does touch it carries its newer state
-// anyway.
-//
-// conflict reports that the pulled and local entries of a touched user
-// differ: the panel may have changed that user again during the pull, so the
-// caller drops the ETag and re-pulls. A full list (sync.users) touches every
-// user, as does a pull older than the retained marks; the pulled list is
-// then dropped unless it equals the local one.
-func (s *Service) mergePulledUsers(pulled []model.UserSpec, since uint64) (merged []model.UserSpec, conflict bool) {
+// A poll captures a service sequence before GET config and a transport
+// receipt just before GET user. Ignore pushes received before the latter,
+// even if consumed during the poll. Legacy sources only have the first cut.
+// For later deltas, retain the local entries and take every untouched user
+// from REST. A later full list or unaccounted overflow touches everyone.
+// A conflict invalidates the ETag and schedules a fresh reconciliation.
+func (s *Service) mergePulledUsers(pulled []model.UserSpec, since, received uint64) (merged []model.UserSpec, conflict bool) {
 	touched := make(map[int]struct{})
-	all := since < s.userEventMarksFloor
+	all := since < s.userEventMarksFloor && (s.droppedLegacySeq > since || s.droppedReceived > received)
 	for _, mark := range s.userEventMarks {
 		if all {
 			break
 		}
-		if mark.seq <= since {
+		if mark.seq <= since || (mark.receivedSeq != 0 && mark.receivedSeq <= received) {
 			continue
 		}
 		if mark.all {
@@ -857,6 +1116,9 @@ func (s *Service) mergePulledUsers(pulled []model.UserSpec, since uint64) (merge
 		return nil, true
 	}
 
+	if len(touched) == 0 {
+		return pulled, false
+	}
 	local := make(map[int]model.UserSpec, len(touched))
 	for _, user := range s.lastUsers {
 		if _, ok := touched[user.ID]; ok {
@@ -993,9 +1255,19 @@ func (s *Service) startPull(ctx context.Context, resync bool) {
 	go func() {
 		defer s.finishPull(ctx)
 		snapshot, err := s.source.Poll(ctx)
+		result := pullResult{userEventSeq: userSeq, configEventSeq: configSeq, mailboxGen: mailboxGen, reset: snapshot.Reset,
+			configReceived: snapshot.ConfigReceived, usersReceived: snapshot.UsersReceived}
 		if err != nil {
 			nlog.Core().Error("poll control plane failed", "error", err)
+			s.wsResyncPending.Store(false)
 			s.pullBackoff.onFailure()
+			if result.reset != nil {
+				result.failed = true
+				select {
+				case s.pullResults <- result:
+				case <-ctx.Done():
+				}
+			}
 			return
 		}
 		s.pullBackoff.onSuccess()
@@ -1005,7 +1277,6 @@ func (s *Service) startPull(ctx context.Context, resync bool) {
 			nlog.Core().Error("control plane config rejected, keeping the running config", "error", snapshot.ConfigErr)
 		}
 
-		result := pullResult{userEventSeq: userSeq, configEventSeq: configSeq, mailboxGen: mailboxGen}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
@@ -1038,25 +1309,83 @@ func (s *Service) finishPull(ctx context.Context) {
 	}
 }
 
+// A REST field retires only receipts that preceded its own request. Both
+// the service queue and the machine mailbox must observe the same boundary.
+func (s *Service) commitConfigReceipts(core, policy uint64) {
+	s.wsConfigApplied = max(s.wsConfigApplied, core)
+	s.wsPolicyApplied = max(s.wsPolicyApplied, policy)
+	if s.machineMailbox != nil && (core != 0 || policy != 0) {
+		s.machineMailbox.CommitConfig(core, policy)
+	}
+}
+
 // applyPullResult processes the result of an async pull on the main goroutine.
 func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	s.wsResyncPending.Store(false)
+	newerCore := s.corePushSeq > result.configEventSeq && (result.configReceived == 0 || s.wsConfigApplied > result.configReceived)
+	newerPolicy := s.policyPushSeq > result.configEventSeq && (result.configReceived == 0 || s.wsPolicyApplied > result.configReceived)
+	if result.reset != nil && !newerPolicy {
+		s.applyDeviceLimitPolicy(result.reset.Policy)
+		s.commitConfigReceipts(0, result.configReceived)
+	}
+	if result.failed {
+		// Do not consume a pending renewal on an incomplete pull.
+		return
+	}
 	configChanged := false
 	// Consumed here rather than when the pull starts, so a failed pull or a
 	// result dropped at shutdown leaves a pending renewal for the next one.
 	certChanged := s.certRenewed()
 
-	staleConfig := result.config != nil && result.configEventSeq != s.configEventSeq.Load() &&
-		result.configHash != s.lastConfigHash
-	if staleConfig {
-		// A validated WS sync.config arrived after this pull started.
-		// Keep that desired config even if its first application failed.
-		// A pending cert renewal still uses it. Discard the older ETag too.
-		result.config = nil
-		s.invalidateConfigCache()
-	}
-	if result.config != nil && result.configHash == s.lastConfigHash && !certChanged {
-		result.config = nil
+	staleConfig := false
+	if cfg := result.config; cfg != nil {
+		p := cfg.DeviceLimitPolicy
+		sameCore := result.configHash == s.lastConfigHash
+		staleCore := newerCore && !sameCore
+		validPolicy := p == nil || !p.Invalid
+		staleConfig = staleCore || (newerPolicy && validPolicy && !samePolicy(p, s.devicePolicy.Load()))
+		if staleConfig {
+			s.invalidateConfigCache()
+		}
+		// A valid disable survives a bad core. Enabling enforcement requires
+		// validation of the accompanying configuration.
+		var validationErr error
+		if staleCore {
+			_, validationErr = s.checkServiceConfig(cfg)
+		} else if !sameCore || certChanged {
+			validationErr = s.validateServiceConfig(cfg)
+		}
+		changed := false
+		var coreReceipt, policyReceipt uint64
+		if !newerPolicy && (validationErr == nil || p == nil || !p.Enforce) {
+			changed = s.applyDeviceLimitPolicy(p)
+			if validPolicy {
+				policyReceipt = result.configReceived
+			}
+		}
+		if !staleCore && validationErr == nil {
+			coreReceipt = result.configReceived
+		}
+		s.commitConfigReceipts(coreReceipt, policyReceipt)
+		switch {
+		case staleCore:
+			result.config = nil
+		case validationErr != nil:
+			if !s.kernel.IsRunning() {
+				s.degraded.Store(true)
+			}
+			nlog.Core().Warn("runtime config validation failed", "error", validationErr)
+			result.config = nil
+			s.invalidateConfigCache()
+		case !certChanged && (sameCore || (changed && result.configHash == computeConfigHash(s.lastConfig))):
+			if changed && s.configRetryPending {
+				s.invalidateConfigCache()
+			}
+			result.config = nil
+		case newerPolicy:
+			result.config = cfg.Clone()
+			result.config.DeviceLimitPolicy = s.devicePolicy.Load()
+		}
 	}
 
 	staleUsers := false
@@ -1064,7 +1393,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		// WS user events were applied while this pull was in flight, so the
 		// pulled entries of the users they touched may predate them: applying
 		// those could restore a removed user or roll back a uuid reset.
-		result.users, staleUsers = s.mergePulledUsers(result.users, result.userEventSeq)
+		result.users, staleUsers = s.mergePulledUsers(result.users, result.userEventSeq, result.usersReceived)
 		if result.users != nil {
 			result.userHash = computeUserHash(result.users)
 		}
@@ -1077,25 +1406,20 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if result.config != nil {
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
-			nlog.Core().Warn("runtime config validation failed", "error", err)
-			result.config = nil
-			// Keep retrying the config instead of answering 304 for it.
-			s.invalidateConfigCache()
-		} else {
-			configChanged = true
-			// Initialize or update node logger
-			if s.nodeLog == nil {
-				s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
-			}
-			s.metricsMu.Lock()
-			s.lastConfig = result.config
-			s.metricsMu.Unlock()
-			s.applyRemoteOverrides(ctx, result.config)
+		configChanged = true
+		// Initialize or update node logger
+		if s.nodeLog == nil {
+			s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
+		}
+		s.metricsMu.Lock()
+		s.lastConfig = result.config
+		s.metricsMu.Unlock()
+		if _, err := s.applyRemoteOverrides(ctx, result.config); err != nil {
+			nlog.Core().Error("polled certificate rejected, keeping current listener", "error", err)
 		}
 	}
 
-	usersChanged := result.users != nil && result.userHash != s.lastUserHash
+	usersChanged := result.users != nil && (s.usersRetryPending || result.userHash != s.lastUserHash)
 	if result.users != nil {
 		if usersChanged && !configChanged {
 			s.applyUserUpdate(ctx, result.users, result.userHash)
@@ -1107,18 +1431,18 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			// as a full snapshot, so it must start from the panel's current
 			// list; a stale baseline would undo REST-only changes on the next
 			// delta.
-			if s.machineMailbox.ReplaceBaseline(result.users, result.mailboxGen) {
+			if s.machineMailbox.ReplaceBaseline(result.users, max(result.mailboxGen, result.usersReceived)) {
 				staleUsers = true
 			}
 		}
-		if s.lastUserHash != result.userHash {
-			// The kernel rejected the list and the old users were restored:
+		if (s.usersRetryPending && !configChanged) || s.lastUserHash != result.userHash {
+			// An incomplete application must not become a cached success:
 			// the ETag must not answer 304 for a list that never applied.
 			staleUsers = true
 		}
 	}
 
-	if staleUsers {
+	if staleUsers && !s.usersRetryPending {
 		// The applied list differs from the pulled one (or will, once the
 		// mailbox drains), so the ETag must not answer 304 for it.
 		s.invalidateUserCache()
@@ -1132,52 +1456,177 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	if configChanged {
 		s.applyChanges(ctx, true, usersChanged)
 	}
+	// The accepted authorization target supersedes older grants even if a
+	// different account is still awaiting repair. A 304 or discarded full
+	// snapshot never advances the users boundary.
+	if result.users != nil && s.lastUserHash == result.userHash {
+		s.wsUsersApplied = max(s.wsUsersApplied, result.usersReceived)
+	}
 }
 
 // ─── User state helpers ─────────────────────────────────────────────────────
 
+// lastUsers is always the desired authorization snapshot. A failed
+// operation changes appliedState.Users, never the target of the next retry.
 func (s *Service) updateUserState(users []model.UserSpec) {
 	if users == nil {
 		users = []model.UserSpec{}
 	}
-	_, _ = s.prepareUserState(users)
-}
-
-func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.UserSpec, prevHash string) {
-	if users == nil {
-		users = []model.UserSpec{}
-	}
-
-	s.metricsMu.RLock()
-	prevUsers = slices.Clone(s.lastUsers)
-	s.metricsMu.RUnlock()
-	prevHash = s.lastUserHash
-
-	s.limiter.UpdateUsers(users)
-	s.speedTracker.UpdateBuckets()
-
+	s.publishUserLimits(users)
 	s.metricsMu.Lock()
 	s.lastUsers = slices.Clone(users)
 	s.metricsMu.Unlock()
 	s.lastUserHash = computeUserHash(users)
-	return prevUsers, prevHash
 }
 
-func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
-	if users == nil {
-		users = []model.UserSpec{}
+// limitOwners keeps a single owner per credential in the tentative
+// limiter snapshot. The incumbent wins even if the conflicting row was
+// listed first. A transfer becomes visible only after the kernel accepts it.
+func (s *Service) limitOwners(users []model.UserSpec) []model.UserSpec {
+	if len(users) == 0 {
+		return users
 	}
+	xrayKeys := cfgKernelType(s.cfg) == "xray" && s.lastConfig != nil
+	key := func(u model.UserSpec) string {
+		if xrayKeys {
+			return limitCredentialKey(s.lastConfig, u)
+		}
+		return u.UUID
+	}
+	incumbent := make(map[string]model.UserSpec, len(s.appliedState.Users))
+	for _, u := range s.appliedState.Users {
+		incumbent[key(u)] = u
+	}
+	chosen := make([]model.UserSpec, 0, len(users))
+	byCredential := make(map[string]int, len(users))
+	for _, u := range users {
+		k := key(u)
+		owner, exists := incumbent[k]
+		if i, duplicate := byCredential[k]; duplicate {
+			if exists && owner.ID == u.ID {
+				chosen[i] = u
+			}
+			continue
+		}
+		byCredential[k] = len(chosen)
+		if exists && owner.ID != u.ID {
+			u = owner
+			s.limitsNeedCommit = true
+		}
+		chosen = append(chosen, u)
+	}
+	return chosen
+}
+
+func (s *Service) publishUserLimits(users []model.UserSpec) {
+	// Keep the active instance's keys intact while a different credential
+	// format is only a candidate. A successful switch republishes its users.
+	if live, next := s.appliedState.Config, s.lastConfig; live != nil && next != nil &&
+		cfgKernelType(s.cfg) == "xray" && (live.Protocol != next.Protocol || live.Cipher != next.Cipher) && s.kernel.IsRunning() {
+		s.limitsNeedCommit = true
+		s.prepareLiveRateChanges(users)
+		return
+	}
+	s.limitsNeedCommit = false
+	users = s.limitOwners(users)
+	s.publishLimitSnapshot(users)
+}
+
+// During a cipher switch, only an unchanged live identity can safely
+// reuse a published bucket. Adjust positive rates in place before the
+// kernel asks for the new rate, so it cannot stage a second bucket while
+// the existing streams still reference the first one.
+func (s *Service) prepareLiveRateChanges(users []model.UserSpec) {
+	if !s.speedTracker.HasLimits() {
+		return
+	}
+	live := s.appliedState.Users
+	byID := make(map[int]int, len(live))
+	for i, u := range live {
+		if u.SpeedLimit > 0 {
+			byID[u.ID] = i
+		}
+	}
+	var updated []model.UserSpec
+	for _, u := range users {
+		i, ok := byID[u.ID]
+		if !ok || u.UUID != live[i].UUID || u.SpeedLimit <= 0 || u.SpeedLimit == live[i].SpeedLimit {
+			continue
+		}
+		if updated == nil {
+			updated = slices.Clone(live)
+		}
+		updated[i].SpeedLimit = u.SpeedLimit
+	}
+	if updated != nil {
+		s.publishLimitSnapshot(updated)
+	}
+}
+
+func (s *Service) publishLimitSnapshot(users []model.UserSpec) {
+	limits := make(map[string]int, len(users))
+	for _, u := range users {
+		if u.DeviceLimit > 0 {
+			limits[u.UUID] = u.DeviceLimit
+		}
+	}
+	s.userDeviceLimits.Store(&limits)
 	s.limiter.UpdateUsers(users)
 	s.speedTracker.UpdateBuckets()
-	s.metricsMu.Lock()
-	s.lastUsers = slices.Clone(users)
-	s.metricsMu.Unlock()
-	s.lastUserHash = hash
+}
+
+// The core caches bucket pointers, so publish the authoritative snapshots
+// first and only then ask the active instance to rebind its per-user buckets.
+func (s *Service) restoreAppliedLimits() {
+	// The candidate cipher may collapse two credentials that the still
+	// running instance treats as distinct. Never filter its confirmed list.
+	s.limitsNeedCommit = false
+	s.publishLimitSnapshot(s.appliedState.Users)
+	if refresher, ok := s.kernel.(userLimiterRefresher); ok {
+		refresher.RefreshUserLimiters()
+	}
+}
+
+func (s *Service) stopKernel() {
+	s.kernelRunning.Store(false)
+	s.kernel.Stop()
+}
+
+func (s *Service) noteAppliedUsers(users []model.UserSpec) {
+	s.appliedState.Users = slices.Clone(users)
+	if s.limitsNeedCommit {
+		s.restoreAppliedLimits()
+	}
+	s.usersRetryPending = false
+	s.kernelRunning.Store(s.kernel.IsRunning())
+}
+
+// An update may remove A and successfully add B before failing on C.
+// Never put A back in a subsequent restart or forget to remove B when the
+// next full snapshot omits it. Stop if revocation cannot be confirmed.
+func (s *Service) reconcileUserFailure(previous []model.UserSpec) {
+	actual := previous
+	if provider, ok := s.kernel.(appliedUsersProvider); ok {
+		actual = provider.AppliedUsers()
+	}
+	if !s.kernel.IsRunning() {
+		actual = nil
+	}
+	if _, revoked := partitionCredentials(actual, s.lastUsers); len(revoked) > 0 {
+		s.stopKernel()
+		actual = nil
+	}
+	s.kernelRunning.Store(s.kernel.IsRunning())
+	s.appliedState.Users = slices.Clone(actual)
+	s.usersRetryPending = true
+	s.invalidateUserCache()
+	s.restoreAppliedLimits()
 }
 
 func (s *Service) recordAppliedConfig(nc *model.NodeSpec, users []model.UserSpec) {
+	s.degraded.Store(false)
 	s.appliedState.Config = nc
-	s.appliedState.Users = users
+	s.noteAppliedUsers(users)
 	s.configRetryPending = false
 	s.deferredUsers = nil
 	s.lastConfigHash = computeConfigHash(nc)
@@ -1186,8 +1635,45 @@ func (s *Service) recordAppliedConfig(nc *model.NodeSpec, users []model.UserSpec
 // startKernel starts (or restarts) the kernel with the given config/users and
 // records the successfully applied state. Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
-	if err := s.kernel.Start(nc, users, s.cert.TLSCert()); err != nil {
-		nlog.Core().Error("failed to start kernel", "error", err)
+	return s.startKernelAttempt(nc, users, false)
+}
+
+func (s *Service) startKernelAttempt(nc *model.NodeSpec, users []model.UserSpec, userRetry bool) bool {
+	if s.certRetryPending || s.cert.AwaitingContent() {
+		return false
+	}
+	if !s.limitsNeedCommit && (s.usersRetryPending || s.configRetryPending) {
+		s.publishUserLimits(users)
+	}
+	wasRunning := s.kernel.IsRunning()
+	err := s.kernel.Start(nc.Clone(), slices.Clone(users), s.cert.TLSCert())
+	applied := users
+	partialStart := false
+	if err != nil && !wasRunning && s.kernel.IsRunning() {
+		// A normal failed replacement may still have an old working listener.
+		// Only the explicit partial-start contract can commit the new config.
+		var partial interface{ PartialStart() bool }
+		provider, ok := s.kernel.(appliedUsersProvider)
+		if ok && errors.As(err, &partial) && partial.PartialStart() {
+			actual := provider.AppliedUsers()
+			if _, unexpected := partitionCredentials(actual, users); len(actual) > 0 && len(unexpected) == 0 {
+				applied = actual
+				partialStart = true
+				err = nil
+			}
+		}
+	}
+	if err != nil {
+		running := s.kernel.IsRunning()
+		s.kernelRunning.Store(running)
+		if userRetry && wasRunning && running && !s.configRetryPending && s.lastConfigHash != "" && s.lastConfigHash == computeConfigHash(nc) {
+			// A rejected user-only fallback left the confirmed listener intact.
+			// Losing its hash would turn a same-config pull into a failed switch
+			// and hold back new, valid credentials along with the invalid ones.
+			return false
+		}
+		s.degraded.Store(true)
+		nlog.Core().Error("failed to start kernel", "error_type", fmt.Sprintf("%T", err))
 		// Poll cached its ETag on receipt. Allow a full REST retry and a
 		// same-hash WS retry, including a failed certificate-only reload.
 		// Keep appliedState and the push generation intact.
@@ -1196,7 +1682,13 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 		return false
 	}
 
-	s.recordAppliedConfig(nc, users)
+	s.recordAppliedConfig(nc, applied)
+	if partialStart {
+		s.usersRetryPending = true
+		s.restoreAppliedLimits()
+		s.invalidateUserCache()
+		nlog.Core().Warn("kernel started with a partial user set", "applied", len(applied), "desired", len(users))
+	}
 
 	// Initialize node logger on first successful start
 	if s.nodeLog == nil {
@@ -1206,7 +1698,7 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 		fullMsg := fmt.Sprintf("speedtracker: %s active_limiters=%d", msg, s.speedTracker.LimitedUserCount())
 		s.nodeLog.Info(fullMsg)
 	})
-	s.nodeLog.Info(fmt.Sprintf("started, %d users", len(users)))
+	s.nodeLog.Info(fmt.Sprintf("started, %d users", len(applied)))
 	return true
 }
 
@@ -1227,7 +1719,11 @@ func (s *Service) ensureRunning() bool {
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
 // Called from WS sync.users and REST polling.
 func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
-	prevUsers, prevHash := s.prepareUserState(users)
+	previous := s.appliedState.Users
+	if previous == nil && s.kernel.IsRunning() {
+		previous = s.lastUsers
+	}
+	s.updateUserState(users)
 	pending := s.configRetryPending
 	if pending && len(users) == 0 {
 		// The pending config now has a valid stopped target.
@@ -1235,8 +1731,8 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		return
 	}
 	if !s.kernel.IsRunning() {
-		if s.lastConfig != nil && len(users) > 0 && !s.ensureRunning() && !pending {
-			s.restoreUserState(prevUsers, prevHash)
+		if s.lastConfig != nil && len(users) > 0 && !s.ensureRunning() {
+			s.reconcileUserFailure(previous)
 		}
 		return
 	}
@@ -1248,24 +1744,23 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	}
 	added, removed, err := s.kernel.UpdateUsers(allowed)
 	if err != nil {
-		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
-		if pending {
-			// Do not resurrect a later revocation by rolling the desired
-			// list back while the same candidate is still failing. Stop
-			// the old listener if it could not enforce the revocation.
-			_, revoked := partitionCredentials(s.appliedState.Users, allowed)
-			if len(revoked) > 0 {
-				s.kernel.Stop()
-				s.appliedState.Users = nil
-			}
-			s.deferredUsers = held
-		}
-		if !s.startKernel(s.lastConfig, users) && !pending {
-			s.restoreUserState(prevUsers, prevHash)
+		nlog.Core().Warn("user update incomplete, retrying authorized snapshot", "error_type", fmt.Sprintf("%T", err))
+		s.deferredUsers = held
+		if !s.startKernelAttempt(s.lastConfig, users, true) {
+			s.reconcileUserFailure(previous)
 		}
 		return
 	}
-	s.appliedState.Users = allowed
+	if s.usersRetryPending && !s.configRetryPending && s.kernel.IsRunning() && s.appliedState.Config != nil {
+		// A failed fallback Start invalidated this hash. Successful in-place
+		// reconciliation confirms the listener still uses its original config.
+		s.lastConfigHash = computeConfigHash(s.appliedState.Config)
+		s.degraded.Store(false)
+	}
+	s.noteAppliedUsers(allowed)
+	if len(held) > 0 {
+		s.restoreAppliedLimits()
+	}
 	s.deferredUsers = held
 	if newHash != "" {
 		s.lastUserHash = newHash
@@ -1290,22 +1785,23 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		// update: UpdateUsers swaps the old uuid for the new one in a single
 		// diff and restarts the kernel if that fails. Removing the old uuid
 		// first could empty and stop a one-user kernel before the add.
-		if s.configRetryPending || !s.kernel.IsRunning() || changesUUID(s.lastUsers, deltaUsers) {
+		if s.usersRetryPending || s.configRetryPending || !s.kernel.IsRunning() || changesUUID(s.lastUsers, deltaUsers) {
 			s.applyUserUpdate(ctx, merged, "")
 			return
 		}
 
-		prevUsers, prevHash := s.prepareUserState(merged)
+		previous := s.lastUsers
+		s.updateUserState(merged)
 		added, err := s.kernel.AddUsers(deltaUsers)
 		if err != nil {
-			nlog.Core().Warn(fmt.Sprintf("AddUsers failed: %v, falling back to UpdateUsers", err))
+			nlog.Core().Warn("AddUsers failed, falling back to UpdateUsers", "error_type", fmt.Sprintf("%T", err))
 			if _, _, err := s.kernel.UpdateUsers(merged); err != nil {
-				nlog.Core().Error(fmt.Sprintf("UpdateUsers fallback failed: %v", err))
-				s.restoreUserState(prevUsers, prevHash)
+				nlog.Core().Error("UpdateUsers fallback failed", "error_type", fmt.Sprintf("%T", err))
+				s.reconcileUserFailure(previous)
 				return
 			}
 		}
-		s.appliedState.Users = s.lastUsers
+		s.noteAppliedUsers(s.lastUsers)
 		if s.nodeLog != nil && added > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users added: +%d", added))
 		}
@@ -1317,7 +1813,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		}
 		filtered := subtractUsers(s.lastUsers, deltaUsers)
 
-		if s.configRetryPending {
+		if s.configRetryPending || s.usersRetryPending {
 			s.applyUserUpdate(ctx, filtered, "")
 			return
 		}
@@ -1326,17 +1822,18 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 
-		prevUsers, prevHash := s.prepareUserState(filtered)
+		previous := s.lastUsers
+		s.updateUserState(filtered)
 		removed, err := s.kernel.RemoveUsers(deltaUsers)
 		if err != nil {
-			nlog.Core().Warn(fmt.Sprintf("RemoveUsers failed: %v, falling back to UpdateUsers", err))
+			nlog.Core().Warn("RemoveUsers failed, falling back to UpdateUsers", "error_type", fmt.Sprintf("%T", err))
 			if _, _, err := s.kernel.UpdateUsers(filtered); err != nil {
-				nlog.Core().Error(fmt.Sprintf("UpdateUsers fallback failed: %v", err))
-				s.restoreUserState(prevUsers, prevHash)
+				nlog.Core().Error("UpdateUsers fallback failed", "error_type", fmt.Sprintf("%T", err))
+				s.reconcileUserFailure(previous)
 				return
 			}
 		}
-		s.appliedState.Users = s.lastUsers
+		s.noteAppliedUsers(s.lastUsers)
 		if s.nodeLog != nil && removed > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users removed: -%d", removed))
 		}
@@ -1371,16 +1868,18 @@ func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
 		return base
 	}
 
-	m := make(map[int]model.UserSpec, len(base))
-	for _, u := range base {
-		m[u.ID] = u
-	}
-	for _, u := range delta {
-		m[u.ID] = u
-	}
-	out := make([]model.UserSpec, 0, len(m))
-	for _, u := range m {
-		out = append(out, u)
+	// Preserve first-arrival order for competing credentials.
+	index := make(map[int]int, len(base)+len(delta))
+	out := make([]model.UserSpec, 0, len(base)+len(delta))
+	for _, list := range [][]model.UserSpec{base, delta} {
+		for _, u := range list {
+			if i, exists := index[u.ID]; exists {
+				out[i] = u
+				continue
+			}
+			index[u.ID] = len(out)
+			out = append(out, u)
+		}
 	}
 	return out
 }
@@ -1439,11 +1938,15 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 				// serving its links for minutes: revoke everyone first, as
 				// removing the last user does.
 				if _, _, err := s.kernel.UpdateUsers([]model.UserSpec{}); err != nil {
-					nlog.Core().Warn("revoking users before stopping the kernel failed", "error", err)
+					nlog.Core().Warn("revoking users before stopping the kernel failed", "error_type", fmt.Sprintf("%T", err))
 				}
 			}
-			s.kernel.Stop()
-			s.appliedState.Users = nil
+			s.stopKernel()
+			s.noteAppliedUsers(nil)
+			if s.certRetryPending || s.cert.AwaitingContent() {
+				return
+			}
+			s.degraded.Store(false)
 			s.configRetryPending = false
 			s.deferredUsers = nil
 			// The desired stopped state is reconciled. The first future
@@ -1453,27 +1956,49 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 		return
 	}
 
-	if usersChanged && s.kernel.IsRunning() {
+	if (usersChanged || s.usersRetryPending) && s.kernel.IsRunning() {
 		// Revoke removed or rotated credentials on the old listener first.
 		// If both Reload and Start fail, only this intersection may remain
 		// active; future user-only updates must keep the additions withheld.
 		kept, held := partitionCredentials(s.lastUsers, s.appliedState.Users)
-		if len(kept) < len(s.appliedState.Users) {
+		revoking := len(kept) < len(s.appliedState.Users)
+		if revoking {
 			if _, _, err := s.kernel.UpdateUsers(kept); err != nil {
-				nlog.Core().Warn("revoking users before config switch failed, stopping kernel", "error", err)
-				s.kernel.Stop()
+				nlog.Core().Warn("revoking users before config switch failed, stopping kernel", "error_type", fmt.Sprintf("%T", err))
+				s.stopKernel()
 				kept = nil
 			}
 		}
 		s.appliedState.Users = kept
 		s.deferredUsers = held
+		if revoking {
+			// The old instance can already admit retained users at new
+			// rates. Promote their buckets before starting a candidate,
+			// and drop revoked UUIDs before a successor can reuse them.
+			s.restoreAppliedLimits()
+			// A successful switch must also publish the full target. Kernels
+			// without staged buckets need that lookup ready before admission.
+			if _, stages := s.kernel.(speedBucketSetter); stages {
+				s.limitsNeedCommit = true
+			} else {
+				s.publishUserLimits(s.lastUsers)
+			}
+		}
+	}
+
+	if s.certRetryPending || s.cert.AwaitingContent() {
+		s.reconcileUserFailure(s.appliedState.Users)
+		return
 	}
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
 	if s.kernel.IsRunning() {
-		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
-			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
+		if !s.limitsNeedCommit && (s.usersRetryPending || s.configRetryPending) {
+			s.publishUserLimits(s.lastUsers)
+		}
+		if err := s.kernel.Reload(s.lastConfig.Clone(), slices.Clone(s.lastUsers), s.cert.TLSCert()); err != nil {
+			nlog.Core().Warn("reload failed, restarting", "error_type", fmt.Sprintf("%T", err))
 		} else {
 			s.recordAppliedConfig(s.lastConfig, s.lastUsers)
 			if s.nodeLog != nil {
@@ -1482,15 +2007,14 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 			return
 		}
 	}
-	// Only config application enters this state. A user-only startup
-	// failure still rolls back the tentative user list and its limiters.
 	if !s.startKernel(s.lastConfig, s.lastUsers) {
 		s.configRetryPending = true
+		s.reconcileUserFailure(s.appliedState.Users)
 	}
 }
 
 func (s *Service) trackAndEnforce(ctx context.Context) {
-	if !s.kernel.IsRunning() && !s.sharedRealityBillingEnabled() {
+	if !s.kernel.IsRunning() && !s.stoppedLedgerAvailable() {
 		return
 	}
 
@@ -1512,47 +2036,113 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 	}
 }
 
+// closeReportAdmission leaves the running HTTP client timeout unchanged.
+// Only shutdown imposes the additional five-second deadline on the old batch.
+func (s *Service) closeReportAdmission() {
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	if s.reportsClosed {
+		return
+	}
+	s.reportsClosed = true
+	if s.reportCancel != nil {
+		s.reportDrainTimer = time.AfterFunc(5*time.Second, s.reportCancel)
+	}
+}
+
+func (s *Service) finishReport() {
+	s.reportMu.Lock()
+	if s.reportDrainTimer != nil {
+		s.reportDrainTimer.Stop()
+		s.reportDrainTimer = nil
+	}
+	s.reportCancel()
+	s.reportCancel = nil
+	s.pushActive.Store(false)
+	s.reportMu.Unlock()
+	s.pushWG.Done()
+}
+
 // pushReportAsync sends the report in a background goroutine so the select
 // loop is never blocked by slow HTTP. Only one push runs at a time.
-func (s *Service) pushReportAsync() {
+func (s *Service) pushReportAsync() { s.pushReportAsyncContext(context.Background()) }
+
+func (s *Service) pushReportAsyncContext(ctx context.Context) {
 	if !s.sink.SupportsReporting() {
 		return
 	}
-	if !s.pushActive.CompareAndSwap(false, true) {
-		nlog.Core().Debug("push already in progress, skipping")
+	s.reportMu.Lock()
+	if ctx.Err() != nil || s.reportsClosed || s.pushActive.Load() || s.pushBackoff.shouldSkip() {
+		s.reportMu.Unlock()
 		return
 	}
-	if s.pushBackoff.shouldSkip() {
-		nlog.Core().Debug("skipping report due to backoff")
-		s.pushActive.Store(false)
-		return
-	}
-
+	s.pushActive.Store(true)
 	s.pushWG.Add(1)
-	traffic := s.tracker.FlushTraffic()
-	aliveIPs := s.tracker.FlushAliveIPs()
-	online := s.tracker.CurrentOnline()
-	status := monitor.Collect()
-	metrics := s.buildMetrics(status)
-	metrics["kernel_status"] = s.kernel.IsRunning()
+	reportCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	s.reportCancel = cancel
+	s.reportMu.Unlock()
 
+	// Snapshot collection must not hold up the shutdown timer.
+	payload, seq := s.collectReport()
 	go func() {
-		defer s.pushWG.Done()
-		defer s.pushActive.Store(false)
-		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
+		defer s.finishReport()
+		if err := s.sendReport(reportCtx, payload, seq); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
-			if len(traffic) > 0 {
-				s.tracker.RestoreTraffic(traffic)
-			}
-			if len(aliveIPs) > 0 {
-				s.tracker.RestoreAliveIPs(aliveIPs)
-			}
 			s.pushBackoff.onFailure()
 			return
 		}
 		s.pushBackoff.onSuccess()
-		nlog.ReportPushed(len(traffic), len(online))
+		nlog.ReportPushed(len(payload.Traffic), len(payload.Online))
 	}()
+}
+
+func (s *Service) collectReport() (controlplane.ReportPayload, uint64) {
+	traffic := s.tracker.FlushTraffic()
+	status := monitor.Collect()
+	metrics := s.buildMetrics(status)
+	var alive map[int][]string
+	var seq uint64
+	if metrics["ws_connected"] == true {
+		// A legacy panel replaces the entire node on REST alive updates.
+		s.restAliveDue.Store(true)
+	} else if s.restAliveDue.Swap(false) {
+		alive, seq = s.tracker.ForceAliveIPsFor(tracker.ChannelREST)
+	} else {
+		alive, seq = s.tracker.FlushAliveIPsFor(tracker.ChannelREST)
+	}
+	return controlplane.ReportPayload{
+		Traffic: traffic, Alive: alive, Online: s.tracker.CurrentOnline(), CPU: status.CPU,
+		Mem:     [2]uint64{status.MemTotal, status.MemUsed},
+		Swap:    [2]uint64{status.SwapTotal, status.SwapUsed},
+		Disk:    [2]uint64{status.DiskTotal, status.DiskUsed},
+		Metrics: metrics,
+	}, seq
+}
+
+func (s *Service) sendReport(ctx context.Context, payload controlplane.ReportPayload, seq uint64) error {
+	var err error
+	if sink, ok := s.sink.(controlplane.ContextSink); ok {
+		err = sink.ReportContext(ctx, payload)
+	} else {
+		err = s.sink.Report(payload)
+	}
+	if err != nil {
+		s.tracker.RestoreTraffic(payload.Traffic)
+		if payload.Alive != nil {
+			s.tracker.MarkAliveRetry(tracker.ChannelREST, seq)
+		}
+		// Only one REST report may be in flight. Roll its cursor back so the
+		// next successful report includes rejections from this failed interval.
+		s.restReportedTotal.Store(payload.Metrics["policy_rejected_total"].(uint64) - payload.Metrics["policy_rejected_delta"].(uint64))
+	}
+	return err
+}
+
+func (s *Service) stoppedLedgerAvailable() bool {
+	// The bundled Xray now retains ordinary and shared generations after
+	// Stop. Other Kernel implementations may only retain the shared ledger.
+	_, bundledXray := s.kernel.(*xray.Xray)
+	return bundledXray || cfgKernelType(s.cfg) == "singbox" || s.sharedRealityBillingEnabled()
 }
 
 func (s *Service) sharedRealityBillingEnabled() bool {
@@ -1569,24 +2159,12 @@ func (s *Service) pushReportSync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
-	shared := s.sharedRealityBillingEnabled()
-	if shared {
-		// An unsuccessful in-flight report must restore its data before flushing.
-		s.pushWG.Wait()
-	}
-	traffic := s.tracker.FlushTraffic()
-	aliveIPs := s.tracker.FlushAliveIPs()
-	online := s.tracker.CurrentOnline()
-	status := monitor.Collect()
-	metrics := s.buildMetrics(status)
-	metrics["kernel_status"] = s.kernel.IsRunning()
-
-	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
+	s.pushWG.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	payload, seq := s.collectReport()
+	if err := s.sendReport(ctx, payload, seq); err != nil {
 		nlog.Core().Warn("failed to push final report", "error", err)
-		if shared {
-			s.tracker.RestoreTraffic(traffic)
-			s.tracker.RestoreAliveIPs(aliveIPs)
-		}
 	}
 }
 
@@ -1594,6 +2172,10 @@ func (s *Service) pushReportSync() {
 // This includes active connections, per-core CPU, GC stats, API call stats,
 // WebSocket status, and limiter hit counts.
 func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
+	return s.buildMetricsFor(status, &s.restReportedTotal)
+}
+
+func (s *Service) buildMetricsFor(status monitor.Status, cursor *atomic.Uint64) map[string]interface{} {
 	s.metricsMu.RLock()
 	lastUsers := s.lastUsers
 	wsClient := s.wsClient
@@ -1669,6 +2251,7 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"speed_limited_users": s.speedTracker.LimitedUserCount(),
 	}
 
+	s.addTelemetry(m, status, wsConnected, cursor)
 	return m
 }
 
@@ -1680,9 +2263,10 @@ func computeConfigHash(cfg *model.NodeSpec) string {
 		return ""
 	}
 	h := sha256.New()
-	// We marshal the entire config to be safe. Node config updates are low-frequency,
-	// so the robustness of capturing all fields outweighs the micro-performance of manual hashing.
-	data, _ := json.Marshal(cfg)
+	// The model also uses json:"-" to keep kernel.ComputeHash identical.
+	core := *cfg
+	core.DeviceLimitPolicy = nil
+	data, _ := json.Marshal(&core)
 	h.Write(data)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -1711,89 +2295,89 @@ func computeUserHash(users []model.UserSpec) string {
 // ─── Device management ──────────────────────────────────────────────────
 
 // sendDeviceBatch reports local device snapshot to panel via WS.
-func (s *Service) sendDeviceBatch() {
+func (s *Service) sendDeviceBatch() { s.sendDeviceSnapshot(false) }
+
+func (s *Service) reportDevices() { s.sendDeviceBatch() }
+
+func (s *Service) sendDeviceReportForce(ctx context.Context) {
+	if ctx.Err() == nil {
+		s.sendDeviceSnapshot(true)
+	}
+}
+
+func (s *Service) sendDeviceSnapshot(force bool) {
+	// Reconnect jitter and periodic ticks can race. Serialize snapshot
+	// generation with enqueue so an older forced snapshot never wins.
+	s.deviceSendMu.Lock()
+	defer s.deviceSendMu.Unlock()
 	s.metricsMu.RLock()
 	wsClient := s.wsClient
 	s.metricsMu.RUnlock()
 	if wsClient == nil || !wsClient.IsConnected() {
-		s.lastWSConnected.Store(false)
+		if s.lastWSConnected.Swap(false) {
+			s.restAliveDue.Store(true)
+		}
 		return
 	}
-
-	wasConnected := s.lastWSConnected.Swap(true)
-	devices := s.tracker.FlushAliveIPs()
-	// FlushAliveIPs returns nil if no changes since last flush
+	var devices map[int][]string
+	var seq uint64
+	if !s.lastWSConnected.Swap(true) || force {
+		devices, seq = s.tracker.ForceAliveIPsFor(tracker.ChannelWS)
+	} else {
+		devices, seq = s.tracker.FlushAliveIPsFor(tracker.ChannelWS)
+	}
 	if devices == nil {
-		if wasConnected {
-			nlog.Core().Debug("device snapshot unchanged, skipping")
+		return
+	}
+	if sender, ok := wsClient.(interface{ TrySendDeviceReport(map[int][]string) bool }); ok {
+		if !sender.TrySendDeviceReport(devices) {
+			s.tracker.MarkAliveRetry(tracker.ChannelWS, seq)
 			return
 		}
-		// The connection just came back: the panel cleared our devices on
-		// disconnect, so send the current snapshot even though it is unchanged.
-		devices = s.tracker.SnapshotAliveIPs()
+	} else {
+		s.sink.ReportDevices(wsClient, devices)
 	}
-	s.sink.ReportDevices(wsClient, devices)
-	nlog.Core().Debug("device snapshot sent", "users", len(devices))
+	// The WS report can displace the last REST contribution even when no
+	// REST tick observes this connection. Force a fresh fallback snapshot.
+	s.restAliveDue.Store(true)
 }
 
-// reportDevices periodically reports device snapshot to panel.
-func (s *Service) reportDevices() {
-	s.sendDeviceBatch()
-}
-
-// sendDeviceReportForce reports the current device snapshot unconditionally,
-// bypassing change detection. It is used after a WS reconnect because the
-// panel clears node devices while the connection is down and only restores
-// them after the node reports again.
-func (s *Service) sendDeviceReportForce(ctx context.Context) {
-	_ = ctx
-	s.metricsMu.RLock()
-	wsClient := s.wsClient
-	s.metricsMu.RUnlock()
-	if wsClient == nil || !wsClient.IsConnected() {
-		return
-	}
-	devices := s.tracker.SnapshotAliveIPs()
-	s.sink.ReportDevices(wsClient, devices)
-}
-
-// ─── Runtime validation ─────────────────────────────────────────────────
+// Runtime validation
 
 func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec, tls kernel.TLSCert) error {
-	if spec == nil {
-		return fmt.Errorf("node spec is nil")
-	}
-	if !containsString(kcfgSupported, spec.Protocol) {
-		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfg.Kernel.Type)
-	}
-	if err := validateTLSRequirements(spec, tls, cfgKernelType(cfg)); err != nil {
+	if err := validateStaticNode(spec, cfgKernelType(cfg), kcfgSupported, cfg != nil && cfg.IsStandalone()); err != nil {
 		return err
 	}
-	if err := validateRuntimeCertConfig(spec); err != nil {
-		return err
-	}
-	return nil
-}
-
-func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelType string) error {
-	needsCert := false
-	switch spec.Protocol {
-	case "hysteria", "hysteria2", "hy2", "tuic", "anytls":
-		needsCert = true
-	case "trojan":
-		if spec.TLS != 2 {
-			needsCert = true
-		}
-	}
-	if needsCert && !hasUsableTLSConfig(spec, tls) {
-		return fmt.Errorf("protocol %q requires TLS certificate files", spec.Protocol)
-	}
-	if spec.TLS == 2 {
-		if err := validateRealityRequirements(spec, kernelType); err != nil {
+	if spec.TLS != 2 {
+		if err := validateTLSRequirements(spec, tls, cfgKernelType(cfg)); err != nil {
 			return err
 		}
 	}
+	return validateRuntimeCertConfig(spec)
+}
+
+func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelType string) error {
+	if spec.TLS == 2 {
+		return validateRealityRequirements(spec, kernelType)
+	}
+	if RequiresCertificate(spec) && !hasUsableTLSConfig(spec, tls) {
+		return fmt.Errorf("protocol %q requires TLS certificate files", spec.Protocol)
+	}
 	return nil
+}
+
+func RequiresCertificate(spec *model.NodeSpec) bool {
+	if spec == nil {
+		return false
+	}
+	if spec.TLS != 0 {
+		return spec.TLS == 1
+	}
+	switch spec.Protocol {
+	case "hysteria", "hysteria2", "hy2", "tuic", "anytls", "trojan":
+		return true
+	}
+	return false
 }
 
 func hasUsableTLSConfig(spec *model.NodeSpec, tls kernel.TLSCert) bool {
@@ -1838,7 +2422,10 @@ func validateRuntimeCertConfig(spec *model.NodeSpec) error {
 	return nil
 }
 
-func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
+func validateRealityRequirements(spec *model.NodeSpec, kernelType string) error {
+	if spec.Protocol != "vless" && spec.Protocol != "trojan" && !(kernelType == "xray" && spec.Protocol == "vmess") {
+		return fmt.Errorf("protocol %q does not support REALITY with %s", spec.Protocol, kernelType)
+	}
 	if spec.TLSSettings == nil {
 		return fmt.Errorf("reality tls requires tls_settings")
 	}

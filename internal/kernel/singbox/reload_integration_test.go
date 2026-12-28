@@ -51,7 +51,7 @@ func reloadSOCKSHop(t *testing.T, cfg config.KernelConfig) (model.OutboundConfig
 	hop := New(cfg)
 	proxy := model.UserSpec{ID: 71, UUID: "00000000-0000-4000-8000-000000000071"}
 	proxyPort := freeTCPPort(t)
-	if err := hop.Start(&model.NodeSpec{Protocol: "socks", ServerPort: proxyPort}, []model.UserSpec{proxy}, kernel.TLSCert{}); err != nil {
+	if err := hop.Start(&model.NodeSpec{ListenIP: "127.0.0.1", Protocol: "socks", ServerPort: proxyPort}, []model.UserSpec{proxy}, kernel.TLSCert{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(hop.Stop)
@@ -195,13 +195,13 @@ func TestSingBoxReloadRestartRestoresListenerOnBindError(t *testing.T) {
 	if _, err := instance.AddUsers([]model.UserSpec{removed}); err != nil {
 		t.Fatal(err)
 	}
-	udp, err := net.ListenPacket("udp", net.JoinHostPort("::", strconv.Itoa(port)))
+	udp, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer udp.Close()
 	old, inbound := instance.nodeConfig, anyTLSInbound(t, instance)
-	next := &model.NodeSpec{Protocol: "mieru", ServerPort: port, Transport: "UDP", NodeID: old.NodeID,
+	next := &model.NodeSpec{ListenIP: "127.0.0.1", Protocol: "mieru", ServerPort: port, Transport: "UDP", NodeID: old.NodeID,
 		CustomOutbounds: []model.OutboundConfig{{Protocol: "direct", Tag: "new-direct"}}}
 	users := []model.UserSpec{kept}
 	if err := instance.Reload(next, users, instance.tls); err == nil || !strings.Contains(err.Error(), "restart") {
@@ -219,7 +219,7 @@ func TestSingBoxReloadRestartRestoresListenerOnBindError(t *testing.T) {
 
 func occupiedReloadPort(t *testing.T) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "[::]:0")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestSingBoxReloadBrokenInbound(t *testing.T) {
 				next.PaddingScheme = "stop=invalid\n0=30-30"
 				cause = "padding"
 			case "same-port-udp":
-				udp, err := net.ListenPacket("udp", net.JoinHostPort("::", strconv.Itoa(port)))
+				udp, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -425,7 +425,7 @@ func TestSingBoxReloadSharedCache(t *testing.T) {
 }
 
 func TestSingBoxReloadReclaimsDrainingCache(t *testing.T) {
-	// A uses the implicit relative cache.db. B must not interrupt A. A
+	// A uses its implicit node-specific cache. B must not interrupt A. A
 	// third box requests A's file again, this time by absolute path.
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -440,7 +440,7 @@ func TestSingBoxReloadReclaimsDrainingCache(t *testing.T) {
 	port, target := freeTCPPort(t), newAnyTLSEchoServer(t)
 	startAnyTLSRemovalKernel(t, instance, port, users)
 	t.Cleanup(instance.Stop)
-	db := filepath.Join(dir, "cache.db")
+	db := filepath.Join(dir, "cache-node-9.db")
 	file := checkReloadCache(t, instance, db, nil)
 	originalCtx, tracker := instance.ctx, instance.connTracker
 	stream := reloadEcho(t, port, user, target, "original")
@@ -524,7 +524,7 @@ func TestSingBoxReloadFailedRestorationStopsBox(t *testing.T) {
 	if err := instance.box.Inbound().Remove(anyTLSInbound(t, instance).Tag()); err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", net.JoinHostPort("::", strconv.Itoa(port)))
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +624,7 @@ func TestSingBoxReloadDebugListener(t *testing.T) {
 		// Check the certificate served on the wire, including after rollback.
 		roots := x509.NewCertPool()
 		roots.AppendCertsFromPEM(cert.CertPEM)
-		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", net.JoinHostPort("::1", strconv.Itoa(port)),
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
 			&tls.Config{RootCAs: roots, ServerName: "anytls.test"})
 		if err != nil {
 			t.Fatal(err)
@@ -660,7 +660,7 @@ func TestSingBoxReloadDebugListener(t *testing.T) {
 func TestSingBoxReloadCrossRoleTCP(t *testing.T) {
 	for _, direction := range []string{"controller-to-inbound", "inbound-to-controller"} {
 		t.Run(direction, func(t *testing.T) {
-			loopback := func(port int) string { return net.JoinHostPort("::1", strconv.Itoa(port)) }
+			loopback := func(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) }
 			file := filepath.Join(t.TempDir(), "clash.json")
 			c := freeTCPPort(t)
 			controllerConfig(t, file, loopback(c), "", "")
@@ -669,13 +669,13 @@ func TestSingBoxReloadCrossRoleTCP(t *testing.T) {
 			p := s.nodeConfig.ServerPort
 			forward := direction == "controller-to-inbound"
 			for _, fail := range []bool{true, false} {
-				// [::]:P + [::1]:C -> [::]:C + [::1]:D, or move the
+				// Move the inbound from P onto C and controller to D, or move the
 				// controller onto P. Block D first to exercise rollback.
 				d := freeTCPPort(t)
 				if fail && forward {
 					// On Windows a wildcard and a more specific bind can
 					// coexist. Occupy the exact candidate controller address.
-					busy, err := net.Listen("tcp6", "[::1]:0")
+					busy, err := net.Listen("tcp4", "127.0.0.1:0")
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -749,7 +749,7 @@ func TestSingBoxReloadCrossRoleUDP(t *testing.T) {
 	if err := anyTLSEcho(stream, "still draining"); err != nil {
 		t.Fatal(err)
 	}
-	if c, err := net.ListenPacket("udp", net.JoinHostPort("::", strconv.Itoa(control.Port))); err == nil {
+	if c, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(control.Port))); err == nil {
 		c.Close()
 		t.Fatal("UDP port unbound")
 	}

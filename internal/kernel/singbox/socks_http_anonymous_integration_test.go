@@ -224,7 +224,7 @@ func TestSocksAndHTTPRefuseAnonymousAfterLastUserRemoved(t *testing.T) {
 					CustomRoute: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}},
 				})
 				user := model.UserSpec{ID: 1, UUID: "00000000-0000-4000-8000-000000000031"}
-				if err := instance.Start(&model.NodeSpec{Protocol: protocol, NodeID: 9, ServerPort: port}, []model.UserSpec{user}, kernel.TLSCert{}); err != nil {
+				if err := instance.Start(&model.NodeSpec{ListenIP: "127.0.0.1", Protocol: protocol, NodeID: 9, ServerPort: port}, []model.UserSpec{user}, kernel.TLSCert{}); err != nil {
 					t.Fatalf("start %s kernel: %v", protocol, err)
 				}
 				t.Cleanup(instance.Stop)

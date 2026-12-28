@@ -130,7 +130,7 @@ func (c *Config) validateStandalone() error {
 	}
 
 	ids := make(map[int]struct{}, len(c.Standalone.Users))
-	uuids := make(map[string]struct{}, len(c.Standalone.Users))
+	uuids := make(map[string]int, len(c.Standalone.Users))
 	for i, user := range c.Standalone.Users {
 		if user.ID <= 0 {
 			return fmt.Errorf("standalone.users[%d].id must be positive", i)
@@ -141,11 +141,11 @@ func (c *Config) validateStandalone() error {
 		if _, exists := ids[user.ID]; exists {
 			return fmt.Errorf("standalone.users[%d].id duplicates %d", i, user.ID)
 		}
-		if _, exists := uuids[user.UUID]; exists {
-			return fmt.Errorf("standalone.users[%d].uuid duplicates %q", i, user.UUID)
+		if previous, exists := uuids[user.UUID]; exists {
+			return fmt.Errorf("standalone.users[%d].uuid duplicates standalone.users[%d].uuid", i, previous)
 		}
 		ids[user.ID] = struct{}{}
-		uuids[user.UUID] = struct{}{}
+		uuids[user.UUID] = i
 	}
 
 	return nil

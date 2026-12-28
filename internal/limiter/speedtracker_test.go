@@ -1,10 +1,12 @@
 package limiter
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/model"
+	"golang.org/x/time/rate"
 )
 
 func TestSpeedTracker_UpdateBuckets(t *testing.T) {
@@ -143,5 +145,174 @@ func TestSpeedTracker_UpdateBuckets_LogCallbackMayCallLimitedUserCount(t *testin
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("deadlock: UpdateBuckets did not finish (log callback vs RWMutex)")
+	}
+}
+
+func TestSpeedTrackerPublishesOnlyLimitedUsers(t *testing.T) {
+	l := New()
+	st := NewSpeedTracker(l)
+	if st.HasLimits() || st.LimitedUserCount() != 0 || st.GetLimiter("a") != nil {
+		t.Fatal("unexpected initial limits")
+	}
+	l.UpdateUsers([]model.UserSpec{
+		{ID: 1, UUID: "a", SpeedLimit: 2},
+		{ID: 2, UUID: "b"},
+		{ID: 3, UUID: "c", SpeedLimit: -1},
+		{ID: 4, SpeedLimit: 10},
+	})
+	st.UpdateBuckets()
+	if !st.HasLimits() || st.LimitedUserCount() != 1 {
+		t.Fatal("the first snapshot must include every addressable limited user before any lookup")
+	}
+	if st.GetLimiter("b") != nil || st.GetLimiter("c") != nil || st.GetLimiter("") != nil {
+		t.Fatal("unexpected bucket")
+	}
+	original := st.GetLimiter("a")
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "a2", SpeedLimit: 4}})
+	st.UpdateBuckets()
+	if original == nil || st.GetLimiter("a") != nil || st.GetLimiter("a2") != original || original.Burst() != 500_000 {
+		t.Fatal("UUID rotation must move and update the existing user's bucket")
+	}
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "a2"}})
+	st.UpdateBuckets()
+	if st.HasLimits() || st.LimitedUserCount() != 0 || st.GetLimiter("a2") != nil {
+		t.Fatal("unexpected limits after clearing the last speed limit")
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = st.GetLimiter("a2") }); n != 0 {
+		t.Fatalf("unlimited lookup allocated %v times", n)
+	}
+}
+
+func TestSpeedTrackerConcurrentRefresh(t *testing.T) {
+	l := New()
+	st := NewSpeedTracker(l)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for i := range 1000 {
+				if i%10 == 0 {
+					st.UpdateBuckets()
+				}
+				if lim := st.GetLimiter("a"); lim != nil && lim.Limit() <= 0 {
+					t.Error("non-positive rate")
+					return
+				}
+			}
+		})
+	}
+	for i := range 100 {
+		l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "a", SpeedLimit: i % 4}})
+		st.UpdateBuckets()
+	}
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "a", SpeedLimit: 7}})
+	st.UpdateBuckets()
+	wg.Wait()
+	if lim := st.GetLimiter("a"); lim == nil || lim.Limit() != 875_000 || lim.Burst() != 875_000 {
+		t.Fatal("stale bucket after concurrent refresh")
+	}
+}
+
+func TestSpeedTrackerStagedOwnerIsolation(t *testing.T) {
+	users := New()
+	st := NewSpeedTracker(users)
+	publish := func(u model.UserSpec) { users.UpdateUsers([]model.UserSpec{u}); st.UpdateBuckets() }
+	a := model.UserSpec{ID: 1, UUID: "same", SpeedLimit: 2}
+	b := model.UserSpec{ID: 2, UUID: a.UUID, SpeedLimit: 1}
+	publish(a)
+	active := st.GetLimiter(a.UUID)
+	candidate := st.StageBucket(b.ID, b.UUID, 1)
+	if candidate == nil || candidate == active || candidate != st.StageBucket(b.ID, b.UUID, 1) {
+		t.Fatal("candidate was shared across owners or not reused")
+	}
+	stagedRotation := st.StageBucket(a.ID, "new", 3)
+	if stagedRotation == active || st.GetLimiter("new") != nil || st.GetLimiter(a.UUID) != active || active.Limit() != 250000 || st.LimitedUserCount() != 1 {
+		t.Fatal("uncommitted identity changed published buckets")
+	}
+	st.DiscardStagedBucket(b.ID, b.UUID)
+	if len(st.staged) != 2 {
+		t.Fatal("first discard removed a second holder's bucket")
+	}
+	st.DiscardStagedBucket(b.ID, b.UUID)
+	st.DiscardStagedBucket(a.ID, "new")
+	if len(st.staged) != 0 || st.GetLimiter(a.UUID) != active || active.Limit() != 250000 {
+		t.Fatal("discard touched current snapshot")
+	}
+	retry := st.StageBucket(b.ID, b.UUID, 1)
+	if retry == candidate || retry == active {
+		t.Fatal("discarded identity reused")
+	}
+	// Refreshing the incumbent must not expose or consume B's staging.
+	publish(a)
+	if st.GetLimiter(a.UUID) != active || len(st.staged) != 1 {
+		t.Fatal("wrong owner promoted")
+	}
+	b.SpeedLimit = 4
+	publish(b)
+	if st.GetLimiter(b.UUID) != retry || len(st.staged) != 0 || retry.Limit() != 500000 || retry.Burst() != 500000 || active.Limit() != 250000 {
+		t.Fatal("promotion did not reuse and update only the successor")
+	}
+	st.DiscardStagedBucket(b.ID, b.UUID)
+	if st.GetLimiter(b.UUID) != retry {
+		t.Fatal("late discard removed a committed bucket")
+	}
+}
+
+func TestSpeedTrackerConcurrentStageAndCommit(t *testing.T) {
+	users := New()
+	st := NewSpeedTracker(users)
+	b := model.UserSpec{ID: 2, UUID: "next", SpeedLimit: 1}
+	bucket := st.StageBucket(b.ID, b.UUID, 1)
+	if bucket == nil || st.HasLimits() || st.GetLimiter(b.UUID) != nil {
+		t.Fatal("staged bucket was visible")
+	}
+	if !bucket.AllowN(time.Now(), bucket.Burst()) {
+		t.Fatal("initial burst unavailable")
+	}
+	users.UpdateUsers([]model.UserSpec{b})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 50 {
+				if got := st.StageBucket(b.ID, b.UUID, 1); got != bucket {
+					t.Error("split concurrent staged bucket")
+					return
+				}
+				st.UpdateBuckets()
+			}
+		})
+	}
+	wg.Wait()
+	if st.GetLimiter(b.UUID) != bucket || len(st.staged) != 0 {
+		t.Fatal("promotion left a second bucket")
+	}
+	for _, limit := range []int{2, 1, 8} {
+		b.SpeedLimit = limit
+		users.UpdateUsers([]model.UserSpec{b})
+		st.UpdateBuckets()
+		if got := st.GetLimiter(b.UUID); got != bucket || got.Limit() != rate.Limit(limit*125000) || got.Burst() != limit*125000 {
+			t.Fatal("hot update failed to reach original writer")
+		}
+	}
+}
+
+func TestSpeedTrackerFailedCandidateKeepsIncumbentBucket(t *testing.T) {
+	users := New()
+	st := NewSpeedTracker(users)
+	k := model.UserSpec{ID: 7, UUID: "kept", SpeedLimit: 1}
+	first := st.StageBucket(k.ID, k.UUID, 1)
+	if first == nil || st.StageBucket(k.ID, k.UUID, 2) != first || first.Limit() != 250000 || first.Burst() != 250000 {
+		t.Fatal("replacement did not reuse and tune the incumbent's private bucket")
+	}
+	st.DiscardStagedBucket(k.ID, k.UUID)
+	if len(st.staged) != 1 || st.GetLimiter(k.UUID) != nil {
+		t.Fatal("failed replacement discarded or published the incumbent's bucket")
+	}
+	users.UpdateUsers([]model.UserSpec{k})
+	st.UpdateBuckets()
+	if st.GetLimiter(k.UUID) != first || len(st.staged) != 0 || first.Limit() != 125000 || first.Burst() != 125000 {
+		t.Fatal("restoring the incumbent split its existing writers from the published rate")
+	}
+	if st.StageBucket(k.ID, k.UUID, 1) != first || len(st.staged) != 0 {
+		t.Fatal("exact published match allocated a private bucket")
 	}
 }

@@ -15,9 +15,10 @@ import (
 // with machine-level auth; WS events are delivered via an externally-managed
 // PushClient supplied by the machine WS mux.
 type MachinePanelControlPlane struct {
-	client *panel.Client
-	kcfg   config.KernelConfig
-	push   PushClient // virtual push client from WS mux (may be nil)
+	client   *panel.Client
+	received *pushReceipts // bound to this node's mailbox by Initial before polling
+	kcfg     config.KernelConfig
+	push     PushClient // virtual push client from WS mux (may be nil)
 
 	registerFn func(statuses chan<- StatusChange) *NodeMailbox
 }
@@ -34,6 +35,7 @@ func NewMachinePanelControlPlane(
 ) *MachinePanelControlPlane {
 	return &MachinePanelControlPlane{
 		client:     client,
+		received:   &pushReceipts{},
 		kcfg:       kcfg,
 		push:       push,
 		registerFn: registerFn,
@@ -56,7 +58,7 @@ func (p *MachinePanelControlPlane) Initial(
 	// In machine mode the orchestrator handles the shared WS handshake, but each
 	// node service still needs one initial REST snapshot so newly discovered nodes
 	// can start immediately instead of waiting for a subsequent WS full-sync.
-	hs, err := p.client.Handshake()
+	hs, err := p.client.HandshakeContext(ctx)
 	if err != nil {
 		nlog.Core().Debug("machine node handshake skipped, using REST", "error", err)
 	}
@@ -67,14 +69,28 @@ func (p *MachinePanelControlPlane) Initial(
 		bootstrap.PullInterval = hs.Settings.PullInterval
 	}
 
-	configSnapshot, err := p.client.GetConfig()
+	var cfgSeq, userSeq uint64
+	if p.push != nil {
+		bootstrap.Push = p.push
+		if p.registerFn != nil {
+			bootstrap.Mailbox = p.registerFn(statuses)
+		}
+	}
+	if bootstrap.Mailbox != nil {
+		p.received = &bootstrap.Mailbox.received
+		cfgSeq = bootstrap.Mailbox.initialConfigGeneration()
+	}
+	configSnapshot, err := p.client.GetConfigContext(ctx)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config: %w", err)
 	}
 	if configSnapshot == nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config is nil")
 	}
-	users, err := p.client.GetUsers()
+	if bootstrap.Mailbox != nil {
+		userSeq = bootstrap.Mailbox.beginInitialUsers()
+	}
+	users, err := p.client.GetUsersContext(ctx)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial users: %w", err)
 	}
@@ -84,21 +100,27 @@ func (p *MachinePanelControlPlane) Initial(
 	}
 	bootstrap.Users = model.UserSpecsFromPanel(users)
 
-	// Register mailbox access after the initial snapshot is prepared, so the
-	// Service can start the kernel immediately and only then drain coalesced WS
-	// state from the machine mailbox.
-	if p.push != nil {
-		if p.registerFn != nil {
-			bootstrap.Mailbox = p.registerFn(statuses)
+	if bootstrap.Mailbox != nil {
+		configChanged, usersChanged, err := bootstrap.Mailbox.seedInitial(&bootstrap, cfgSeq, userSeq)
+		if err != nil {
+			p.InvalidateConfigCache()
+			p.InvalidateUserCache()
+			return Bootstrap{}, err
 		}
-		bootstrap.Push = p.push
+		// The service receives a merged target, not the bytes behind these
+		// validators. Force a full pull to repair a lost reverse push.
+		if configChanged {
+			p.InvalidateConfigCache()
+		}
+		if usersChanged {
+			p.InvalidateUserCache()
+		}
 	}
-
 	return bootstrap, nil
 }
 
 func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
-	return pollPanel(ctx, p.client, p.kcfg, "machine poll")
+	return pollPanel(ctx, p.client, p.kcfg, "machine poll", p.received)
 }
 
 func (p *MachinePanelControlPlane) Discover(
@@ -111,7 +133,11 @@ func (p *MachinePanelControlPlane) Discover(
 }
 
 func (p *MachinePanelControlPlane) Report(payload ReportPayload) error {
-	return p.client.Report(
+	return p.ReportContext(context.Background(), payload)
+}
+
+func (p *MachinePanelControlPlane) ReportContext(ctx context.Context, payload ReportPayload) error {
+	return p.client.ReportContext(ctx,
 		payload.Traffic, payload.Alive, payload.Online,
 		payload.CPU, payload.Mem, payload.Swap, payload.Disk,
 		payload.Metrics,

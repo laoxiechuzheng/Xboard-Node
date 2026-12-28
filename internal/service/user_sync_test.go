@@ -597,7 +597,7 @@ func TestStalePullRepullsAreCapped(t *testing.T) {
 	}
 }
 
-// A pulled list the kernel rejects is rolled back; its ETag must go too, or
+// A failed update must retain the latest revocations and drop its ETag, or
 // later pulls answer 304 and the list is never retried.
 func TestPulledUsersRejectedByKernelDropETag(t *testing.T) {
 	k := &fakeKernel{running: true, updateErr: errors.New("update failed"), startErr: errors.New("start failed")}
@@ -609,8 +609,8 @@ func TestPulledUsersRejectedByKernelDropETag(t *testing.T) {
 	pulled := []model.UserSpec{{ID: 1, UUID: "u1"}}
 	s.applyPullResult(context.Background(), pullResult{users: pulled, userHash: computeUserHash(pulled), userEventSeq: s.userEventSeq.Load()})
 
-	if got := usersByID(s.lastUsers); !mapsEqual(got, usersByID(before)) {
-		t.Fatalf("users = %v, want the old users restored", got)
+	if got := usersByID(s.lastUsers); !mapsEqual(got, usersByID(pulled)) || !s.usersRetryPending || k.running {
+		t.Fatalf("users = %v, want only the authorized retry target and stopped listener", got)
 	}
 	if src.invalidations.Load() != 1 || s.stalePullDiscards != 1 {
 		t.Fatalf("invalidations = %d, stale discards = %d, want 1, 1", src.invalidations.Load(), s.stalePullDiscards)
@@ -894,7 +894,7 @@ func TestInvalidPulledConfigStillAppliesUsers(t *testing.T) {
 			t.Fatalf("pull %d: running config replaced by %+v", i+1, s.lastConfig)
 		}
 	}
-	if renewal.Load() || k.reloadCalls != 1 || k.reloadConfig != running {
+	if renewal.Load() || k.reloadCalls != 1 || k.reloadConfig == running || computeConfigHash(k.reloadConfig) != computeConfigHash(running) {
 		t.Fatalf("cert renewal: pending = %v, reloads = %d, config = %+v, want restart with the running config",
 			renewal.Load(), k.reloadCalls, k.reloadConfig)
 	}
@@ -925,7 +925,7 @@ func TestCertRenewalSurvivesFailedPull(t *testing.T) {
 	src.waitPoll(t)
 	src.reply(t, pollReply{snapshot: controlplane.Snapshot{}})
 	s.applyPullResult(ctx, receivePullResult(t, s))
-	if renewal.Load() || k.reloadCalls != 1 || k.reloadConfig != s.lastConfig {
+	if renewal.Load() || k.reloadCalls != 1 || k.reloadConfig == s.lastConfig || computeConfigHash(k.reloadConfig) != computeConfigHash(s.lastConfig) {
 		t.Fatalf("after the next pull: renewal pending = %v, reloads = %d, want false, 1", renewal.Load(), k.reloadCalls)
 	}
 }

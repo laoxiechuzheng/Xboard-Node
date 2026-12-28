@@ -6,21 +6,25 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	googleUUID "github.com/google/uuid"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/uuid"
 	xrayCore "github.com/xtls/xray-core/core"
 	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
+	hysteriaaccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/trojan"
@@ -38,8 +42,8 @@ import (
 )
 
 const (
-	// drainTimeout is how long Stop waits for in-flight connections to finish
-	// before hard-killing the instance. Skipped during hot-reload for speed.
+	// Historical graceful drain interval. Native tasks get a further
+	// second to publish counters, within the process shutdown budget.
 	drainTimeout = 5 * time.Second
 	// startTimeout caps how long instance.Start() may block.
 	startTimeout = 30 * time.Second
@@ -54,32 +58,40 @@ const (
 //   - instance.Start() and instance.Close() run OUTSIDE the lock.
 //   - running (atomic) gates fast-path checks in IsRunning / GetConnections.
 type Xray struct {
-	cfg         config.KernelConfig
-	lifecycleMu sync.Mutex
+	cfg          config.KernelConfig
+	lifecycleMu  sync.Mutex
+	owners       authOwners      // validator index of this instance, protected by lifecycleMu
+	lifecycleCtx context.Context // guarded by mu, as are geoCancel and stopping
+	geoCancel    context.CancelFunc
+	stopping     int
+	retiring     map[int][2]int64
 
 	// mu protects instance, limitDispatcher, users, protocol, inboundTag,
 	// lastKernelHash, and cumTraffic. Never held during slow I/O.
-	mu               sync.Mutex
-	instance         *xrayCore.Instance
-	limitDispatcher  *LimitDispatcher
-	users            []model.UserSpec
-	nodeConfig       *model.NodeSpec
-	tls              kernel.TLSCert
-	protocol         string
-	inboundTag       string
-	lastKernelHash   string
-	cumTraffic       map[int][2]int64
-	speedLimitFunc   func(string) *rate.Limiter
-	audit            *auditLogger
-	sharedRuntime    *sharedRealityRuntime
-	sharedStatsUsers map[int]struct{}
-	sharedRetired    []*sharedRealityGeneration
-	sharedLedger     atomic.Bool
+	mu              sync.Mutex
+	instance        *xrayCore.Instance
+	limitDispatcher *LimitDispatcher
+	users           []model.UserSpec
+	nodeConfig      *model.NodeSpec
+	tls             kernel.TLSCert
+	protocol        string
+	inboundTag      string
+	lastKernelHash  string
+	cumTraffic      map[int][2]int64
+	speedLimitFunc  func(string) *rate.Limiter
+	stageBucket     func(int, string, int64) *rate.Limiter
+	discardBucket   func(int, string)
+	audit           *auditLogger
+	sharedRuntime   *sharedRealityRuntime
+	statsUsers      statsKeys
+	ledger          UserIPLedger
+	sharedRetired   []*sharedRealityGeneration
+	sharedLedger    atomic.Bool
 
 	// drainingLDs holds the dispatchers of replaced or stopped non-ledger
-	// instances while closeOld drains them (up to minutes), so user removals
+	// instances while the old generation drains (up to minutes), so user removals
 	// and CloseUserConnections still reach their live links.
-	drainingLDs map[*LimitDispatcher]struct{}
+	drainingLDs map[*LimitDispatcher]*sharedRealityGeneration
 
 	// running is set after a successful Start and cleared before shutdown.
 	// Atomic so IsRunning / GetConnections never block.
@@ -93,6 +105,40 @@ func New(cfg config.KernelConfig) *Xray {
 		cumTraffic: make(map[int][2]int64),
 		audit:      audit,
 	}
+}
+
+func (k *Xray) SetDeviceGateFunc(fn func(uuid string) (limit int, hardCapMode bool, onReject func())) {
+	if fn == nil {
+		k.ledger.gate.Store(nil)
+		return
+	}
+	k.ledger.gate.Store(&fn)
+}
+
+// SetDevicePlanGateFunc binds policy to the actual grant, independent of
+// when the control plane publishes the successor's UUID lookup snapshot.
+func (k *Xray) SetDevicePlanGateFunc(fn func(uuid string, plan int) (limit int, hardCapMode bool, onReject func())) {
+	if fn == nil {
+		k.ledger.planGate.Store(nil)
+		return
+	}
+	k.ledger.planGate.Store(&fn)
+}
+
+func (k *Xray) CoreVersion() string { return xrayCore.Version() }
+
+// SetLifecycleContext binds resource preparation to the service generation.
+// The core itself retains a separate lifetime so shutdown can harvest stats.
+func (k *Xray) SetLifecycleContext(ctx context.Context) {
+	k.mu.Lock()
+	k.lifecycleCtx = ctx
+	k.mu.Unlock()
+}
+
+func (k *Xray) AppliedUsers() []model.UserSpec {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return slices.Clone(k.users)
 }
 
 func (x *Xray) Name() string { return "xray" }
@@ -131,6 +177,12 @@ func (x *Xray) Protocols() []string {
 func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
+	return x.startLocked(nodeConfig, users, tls)
+}
+
+// All lifecycle and user-set mutations are serialized. In particular, a
+// partial UserManager result must never be published into a newer core.
+func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	aliasNode := x.sharedRealityEnabled() && isSharedRealityNode(nodeConfig)
 	if aliasNode {
 		if err := validateSharedRealityNode(nodeConfig); err != nil {
@@ -141,7 +193,17 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		}
 	}
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
-	x.ensureGeoData(nodeConfig)
+	x.mu.Lock()
+	coldVLESS := x.instance == nil && nodeConfig.Protocol == "vless"
+	x.mu.Unlock()
+	requested := users
+	users, owners, err := prepareFullUsers(nodeConfig, users, coldVLESS)
+	if err != nil {
+		return err
+	}
+	if err := x.ensureGeoData(nodeConfig); err != nil {
+		return err
+	}
 
 	data, err := marshalConfig(x.cfg, nodeConfig, users, tls)
 	if err != nil {
@@ -152,6 +214,9 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	if err != nil {
 		if aliasNode {
 			return fmt.Errorf("parse shared REALITY xray config: invalid configuration (credential details suppressed)")
+		}
+		if nodeConfig.TLS == 2 {
+			return errors.New("parse xray REALITY configuration: invalid settings (credentials suppressed)")
 		}
 		return fmt.Errorf("parse xray config: %w", err)
 	}
@@ -172,18 +237,32 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	}
 	inst, err := xrayCore.NewWithContext(ctx, pbConfig)
 	ld := globalLimitDispatcher.Load()
+	globalLimitDispatcher.Store(nil)
 	xrayCreationMu.Unlock()
 	if err != nil {
 		if sharedRuntime != nil {
 			return fmt.Errorf("create shared REALITY xray core: invalid configuration (credential details suppressed)")
 		}
+		if nodeConfig.TLS == 2 {
+			return errors.New("create xray REALITY core: invalid settings (credentials suppressed)")
+		}
 		return fmt.Errorf("create xray: %w", err)
 	}
+	x.mu.Lock()
+	lookup, previous := x.speedLimitFunc, x.users
+	x.mu.Unlock()
+	staged := x.configureBandwidth(inst, lookup, users, provisionalUUIDs(nodeConfig, previous, requested, users))
 	x.configureDispatcher(ld, nodeConfig, users)
 
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
 	if err := startWithTimeout(inst, startTimeout); err != nil {
-		inst.Close()
+		x.discardStagedUsers(staged)
+		if ld != nil {
+			ld.ResetConns()
+		}
+		if nodeConfig.TLS == 2 && !errors.Is(err, context.DeadlineExceeded) {
+			return errors.New("start xray REALITY core failed (credentials suppressed)")
+		}
 		return err
 	}
 
@@ -192,32 +271,19 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	if aliasNode {
 		x.sharedLedger.Store(true)
 	}
-	old := x.instance
-	oldLD := x.limitDispatcher
-	var retired *sharedRealityGeneration
-	if x.sharedRealityLedgerEnabled() && old != nil {
-		retired = &sharedRealityGeneration{instance: old, dispatcher: oldLD, runtime: x.sharedRuntime, users: x.sharedUserIDsLocked()}
-		x.sharedRetired = append(x.sharedRetired, retired)
-	} else if old != nil && oldLD != ld {
-		x.addDrainingLocked(oldLD)
-	}
+	retired := x.detachGenerationLocked()
 	draining := x.drainingDispatchersLocked()
 	x.instance = inst
+	x.owners = owners
 	x.limitDispatcher = ld
-	x.users = users
+	x.users = users // prepareFullUsers owns this slice
 	x.nodeConfig = nodeConfig
 	x.tls = tls
 	x.protocol = nodeConfig.Protocol
 	x.inboundTag = nodeConfig.Protocol + "-in"
-	if !x.sharedRealityLedgerEnabled() {
-		x.cumTraffic = make(map[int][2]int64)
-	} else {
-		x.sharedRuntime = sharedRuntime
-		x.sharedStatsUsers = make(map[int]struct{}, len(users))
-		for _, user := range users {
-			x.sharedStatsUsers[user.ID] = struct{}{}
-		}
-	}
+	x.sharedRuntime = sharedRuntime
+	x.statsUsers = make(statsKeys, len(users))
+	x.statsUsers.add(users)
 	x.lastKernelHash = kernel.ComputeHash(nodeConfig, users)
 	x.running.Store(true)
 	if sharedRuntime != nil {
@@ -235,16 +301,17 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
 	if retired != nil {
 		go x.retireSharedReality(retired)
-	} else {
-		x.closeOld(old, oldLD)
 	}
-
-	x.updateBandwidthLimits(users)
 
 	nlog.Core().Info("xray started",
 		"users", len(users),
 		"protocol", nodeConfig.Protocol,
 	)
+	// Report a partial start only once the filtered instance is serving.
+	// Creation, bind and replacement errors must never carry this marker.
+	if skipped := len(requested) - len(users); skipped > 0 {
+		return partialStartError(skipped)
+	}
 	return nil
 }
 
@@ -253,48 +320,40 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
-	same := x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
+	same := x.instance != nil && x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
 	if same {
-		x.users = users
+		x.commitUsersLocked(slices.Clone(users), users, 0)
 		x.mu.Unlock()
 		x.updateDispatcherLimits(users)
-		x.updateBandwidthLimits(users)
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
 	}
 	x.mu.Unlock()
 
 	nlog.Core().Info("xray: configuration changed, performing full restart")
-	return x.Start(nodeConfig, users, tls)
+	return x.startLocked(nodeConfig, users, tls)
 }
 
 // Stop gracefully shuts down the kernel, draining active connections first.
 func (x *Xray) Stop() {
-	x.lifecycleMu.Lock()
-	defer x.lifecycleMu.Unlock()
-	if x.sharedRealityLedgerEnabled() {
-		x.stopSharedReality()
-		return
-	}
-	x.running.Store(false)
-
+	// Interrupt a download before waiting for a Start holding lifecycleMu.
 	x.mu.Lock()
-	inst := x.instance
-	ld := x.limitDispatcher
-	x.instance = nil
-	x.limitDispatcher = nil
-	if inst != nil {
-		x.addDrainingLocked(ld)
+	x.stopping++
+	if x.geoCancel != nil {
+		x.geoCancel()
 	}
 	x.mu.Unlock()
-
-	if ld != nil {
-		drainConns(ld, drainTimeout)
-	}
-	x.closeOld(inst, ld)
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
+	x.stopGenerations()
+	x.mu.Lock()
+	x.stopping--
+	x.mu.Unlock()
 }
 
 func (x *Xray) IsRunning() bool { return x.running.Load() }
@@ -310,43 +369,10 @@ func tlsEqual(a, b kernel.TLSCert) bool {
 // available. The dispatcher intentionally no longer wraps transport links,
 // so traffic accounting must come from xray-core itself.
 func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
-	if !x.running.Load() && !x.sharedRealityLedgerEnabled() {
-		return nil, nil, 0, nil
-	}
-
 	x.mu.Lock()
-	dispatchers := []*LimitDispatcher{x.limitDispatcher}
-	if x.sharedRealityLedgerEnabled() {
-		for _, generation := range x.sharedRetired {
-			dispatchers = append(dispatchers, generation.dispatcher)
-		}
-	}
-	traffic, err = x.aggregateStats()
+	traffic = x.aggregateStatsLocked()
 	x.mu.Unlock()
-	if err != nil {
-		return nil, nil, 0, err
-	}
-
-	for _, ld := range dispatchers {
-		if ld == nil {
-			continue
-		}
-		ips, count := ld.GetConnectionState()
-		connCount += count
-		if aliveIPs == nil {
-			aliveIPs = ips
-			continue
-		}
-		for id, addresses := range ips {
-			if aliveIPs[id] == nil {
-				aliveIPs[id] = addresses
-				continue
-			}
-			for address, active := range addresses {
-				aliveIPs[id][address] = active
-			}
-		}
-	}
+	aliveIPs, connCount = x.ledger.snapshot()
 	return traffic, aliveIPs, connCount, nil
 }
 
@@ -372,18 +398,36 @@ func (x *Xray) CloseUserConnections(_ context.Context, uuid string) error {
 	return nil
 }
 
+// SetSpeedBucketFuncs connects tentative admissions to the same tracker
+// that publishes the applied users. Older callers may omit both functions.
+func (k *Xray) SetSpeedBucketFuncs(stage func(uid int, uuid string, speedLimit int64) *rate.Limiter, discard func(uid int, uuid string)) {
+	k.lifecycleMu.Lock()
+	defer k.lifecycleMu.Unlock()
+	k.stageBucket, k.discardBucket = stage, discard
+}
+
 // SetSpeedLimitFunc wires xray's patched bandwidth feature to the shared
 // per-user limiter callback used by the service layer. Unlike the old no-op
 // behavior, xray now consumes this callback to support dynamic speed updates.
 func (x *Xray) SetSpeedLimitFunc(fn func(string) *rate.Limiter) {
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
 	x.mu.Lock()
+	defer x.mu.Unlock()
 	x.speedLimitFunc = fn
-	x.mu.Unlock()
-	x.updateBandwidthLimits(nil)
+	x.configureBandwidth(x.instance, fn, x.users, nil)
+}
+
+// RefreshUserLimiters rebinds the applied accounts after Service restores
+// the authoritative snapshot. A nil lookup result clears a stale bucket.
+func (k *Xray) RefreshUserLimiters() {
+	k.lifecycleMu.Lock()
+	defer k.lifecycleMu.Unlock()
+	k.updateBandwidthLimits(nil)
 }
 
 // SetDeviceLimitFunc is a no-op for xray — device limits are already
-// gate-kept by LimitDispatcher.checkDeviceLimit at Dispatch time.
+// gate-kept by LimitDispatcher at dispatch time.
 func (x *Xray) SetDeviceLimitFunc(_ func(string) (int, bool)) {}
 
 // UpdateGlobalDevices is a no-op for xray — xray handles device limits differently.
@@ -403,10 +447,8 @@ func (x *Xray) ClearGlobalDevices() {}
 // existing users, so this method always merges properties and refreshes the
 // dispatcher limits — even when no brand-new users need to be added.
 func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
-	if x.sharedRealityLedgerEnabled() {
-		x.lifecycleMu.Lock()
-		defer x.lifecycleMu.Unlock()
-	}
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
@@ -417,31 +459,28 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 	// An existing ID with a new UUID is a replacement: its old account must
 	// leave the inbound and the new one join it, or the dispatcher (pinned to
 	// the new UUID) would lock the user out.
-	userMap := make(map[int]model.UserSpec, len(x.users))
-	for _, u := range x.users {
-		userMap[u.ID] = u
+	// Preserve input order: if two new accounts claim the same key, the
+	// first successful registration wins, not a random map iteration.
+	merged := slices.Clone(x.users)
+	positions := make(map[int]int, len(merged))
+	for i, u := range merged {
+		positions[u.ID] = i
 	}
-	var toAdd, toReplace []model.UserSpec
 	for _, u := range users {
-		if existing, exists := userMap[u.ID]; !exists {
-			toAdd = append(toAdd, u)
-		} else if existing.UUID != u.UUID {
-			toReplace = append(toReplace, existing)
-			toAdd = append(toAdd, u)
+		if idx, ok := positions[u.ID]; ok {
+			merged[idx] = u
+		} else {
+			positions[u.ID] = len(merged)
+			merged = append(merged, u)
 		}
-		userMap[u.ID] = u // always overwrite properties
-	}
-	merged := make([]model.UserSpec, 0, len(userMap))
-	for _, u := range userMap {
-		merged = append(merged, u)
 	}
 
+	toAdd, toReplace := kernel.UserDiff(x.users, merged)
 	if len(toAdd) == 0 {
 		// No new kernel users, but properties (limits) may have changed.
-		x.users = merged
+		x.commitUsersLocked(merged, merged, 0)
 		x.mu.Unlock()
 		x.updateDispatcherLimits(merged)
-		x.updateBandwidthLimits(merged)
 		return 0, nil
 	}
 
@@ -455,54 +494,15 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		nc, t := x.nodeConfig, x.tls
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: AddUsers fallback to restart", "reason", err)
-		if err := x.Start(nc, merged, t); err != nil {
+		if err := x.startLocked(nc, merged, t); err != nil {
 			return 0, err
 		}
 		return len(toAdd), nil
 	}
 
-	proto := x.protocol
-	nc := x.nodeConfig
 	x.mu.Unlock()
-
-	ctx := context.Background()
-	// Same order as UpdateUsers: remove replaced accounts, install the new
-	// set (cutting the old UUIDs' links and admitting the new users and
-	// UUIDs before the inbound can authenticate them), then add.
-	for _, u := range toReplace {
-		if err := um.RemoveUser(ctx, userEmail(u.ID)); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped in AddUsers", "user", u.ID, "error", err)
-		}
-	}
-	x.updateDispatcherLimits(merged)
-
-	added := 0
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user, cannot build account", "user", u.ID, "error", err)
-			continue
-		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed", "user", u.ID, "error", err)
-			continue
-		}
-		added++
-	}
-
-	// Update bookkeeping with full merged list (new users + updated properties).
-	x.mu.Lock()
-	x.users = merged
-	if x.sharedRealityLedgerEnabled() {
-		for _, user := range merged {
-			x.sharedStatsUsers[user.ID] = struct{}{}
-		}
-	}
-	x.mu.Unlock()
-	x.updateBandwidthLimits(merged)
-
-	nlog.Core().Info("xray: users added via UserManager", "added", added, "total", len(merged))
-	return added, nil
+	added, _, err := x.applyUserChanges(um, merged, toAdd, toReplace)
+	return added, err
 }
 
 // RemoveUsers removes users from the running kernel via xray's UserManager API.
@@ -510,10 +510,8 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 // The removed users' live links are interrupted, and their new (mux/XUDP)
 // dispatches refused, when updateDispatcherLimits installs the kept set.
 func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
-	if x.sharedRealityLedgerEnabled() {
-		x.lifecycleMu.Lock()
-		defer x.lifecycleMu.Unlock()
-	}
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
@@ -523,10 +521,11 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	for _, u := range users {
 		removeSet[u.ID] = struct{}{}
 	}
-	var kept []model.UserSpec
+	var kept, revoked []model.UserSpec
 	removed := 0
 	for _, u := range x.users {
 		if _, rm := removeSet[u.ID]; rm {
+			revoked = append(revoked, u)
 			removed++
 		} else {
 			kept = append(kept, u)
@@ -543,7 +542,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		// live links and refuses their new dispatches, so the instance
 		// drains at once instead of serving them while Stop waits.
 		x.updateDispatcherLimits(nil)
-		x.Stop()
+		x.stopGenerations()
 		return removed, nil
 	}
 
@@ -556,7 +555,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		nc, t := x.nodeConfig, x.tls
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: RemoveUsers fallback to restart", "reason", err)
-		if err := x.Start(nc, kept, t); err != nil {
+		if err := x.startLocked(nc, kept, t); err != nil {
 			return 0, err
 		}
 		return removed, nil
@@ -565,20 +564,22 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 
 	ctx := context.Background()
 	actualRemoved := 0
-	for _, u := range users {
+	for _, u := range revoked {
 		email := userEmail(u.ID)
 		if err := um.RemoveUser(ctx, email); err != nil {
 			nlog.Core().Debug("xray: RemoveUser skipped", "user", u.ID, "error", err)
 			continue
 		}
+		x.owners.remove(u.ID)
 		actualRemoved++
 	}
 
 	x.mu.Lock()
 	x.users = kept
+	x.lastKernelHash = kernel.ComputeHash(x.nodeConfig, kept)
 	x.mu.Unlock()
 	x.updateDispatcherLimits(kept)
-	x.updateBandwidthLimits(kept)
+	x.removeBandwidthLimits(revoked)
 
 	nlog.Core().Info("xray: users removed via UserManager", "removed", actualRemoved, "total", len(kept))
 	return actualRemoved, nil
@@ -590,10 +591,8 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 // users, and of the old UUID of a user whose UUID changed, are interrupted
 // when updateDispatcherLimits installs the new set.
 func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err error) {
-	if x.sharedRealityLedgerEnabled() {
-		x.lifecycleMu.Lock()
-		defer x.lifecycleMu.Unlock()
-	}
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
@@ -609,16 +608,15 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		// anyone on inbounds that read an empty account list as "no
 		// authentication" (http), and a restart would do just that.
 		x.updateDispatcherLimits(nil)
-		x.Stop()
+		x.stopGenerations()
 		return 0, removed, nil
 	}
 
 	if added == 0 && removed == 0 {
 		// Only limits changed — update dispatcher without restart.
-		x.users = users
+		x.commitUsersLocked(slices.Clone(users), users, 0)
 		x.mu.Unlock()
 		x.updateDispatcherLimits(users)
-		x.updateBandwidthLimits(users)
 		nlog.Core().Info("xray: limits updated, kernel unchanged")
 		return 0, 0, nil
 	}
@@ -633,52 +631,91 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		nc, t := x.nodeConfig, x.tls
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: UpdateUsers fallback to restart", "reason", umErr)
-		if err = x.Start(nc, users, t); err != nil {
+		if err = x.startLocked(nc, users, t); err != nil {
 			return 0, 0, err
 		}
 		return
 	}
 
-	proto := x.protocol
-	nc := x.nodeConfig
 	x.mu.Unlock()
+	return x.applyUserChanges(um, users, toAdd, toRemove)
+}
 
+// Remove and revoke before adding replacements. Publish only accounts the
+// inbound accepted. A partial failure must remain visible to the next diff,
+// even when the requested set is identical to a previous successful Start.
+func (x *Xray) applyUserChanges(um xrayProxy.UserManager, desired, toAdd, toRemove []model.UserSpec) (added, removed int, err error) {
 	ctx := context.Background()
-
-	// Remove first, then add (order matters for UUID changes on same ID)
-	for _, u := range toRemove {
-		email := userEmail(u.ID)
-		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers", "user", u.ID, "error", err)
+	x.mu.Lock()
+	proto, nc := x.protocol, x.nodeConfig
+	inst, lookup, previous := x.instance, x.speedLimitFunc, x.users
+	x.mu.Unlock()
+	bm := bandwidthManager(inst)
+	provisional := provisionalUUIDs(nc, previous, desired, toAdd)
+	var failures []error
+	pending := make(map[int]bool, len(toAdd))
+	for _, u := range toAdd {
+		pending[u.ID] = true
+	}
+	applied := make([]model.UserSpec, 0, len(desired))
+	for _, u := range desired {
+		if !pending[u.ID] {
+			applied = append(applied, u)
 		}
 	}
-	// Install the new set between removal and addition: it cuts the live
-	// links of removed users and old UUIDs, and admits added users (and new
-	// UUIDs) before the inbound can authenticate them.
-	x.updateDispatcherLimits(users)
+	for _, u := range toRemove {
+		if e := um.RemoveUser(ctx, userEmail(u.ID)); e != nil {
+			failures = append(failures, fmt.Errorf("xray: cannot remove user %d", u.ID))
+		} else {
+			x.owners.remove(u.ID)
+			removed++
+		}
+	}
+	if len(toRemove) > 0 {
+		x.updateDispatcherLimits(applied)
+		x.removeBandwidthLimits(toRemove)
+	}
 	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user in UpdateUsers", "user", u.ID, "error", err)
+		key, e := x.owners.check(nc, u)
+		if e != nil {
+			failures = append(failures, e)
 			continue
 		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed in UpdateUsers", "user", u.ID, "error", err)
+		account, e := toMemoryUser(proto, nc, u)
+		if e != nil {
+			failures = append(failures, fmt.Errorf("xray: cannot build account for user %d", u.ID))
+			continue
 		}
+		// The validator may authenticate immediately after AddUser. Install
+		// the successor's own limit first, and undo it if registration fails.
+		staged := x.bindBandwidth(bm, lookup, u, provisional[u.UUID])
+		if e = um.AddUser(ctx, account); e != nil {
+			if staged {
+				x.discardBucket(u.ID, u.UUID)
+			}
+			if bm != nil {
+				bm.SetUserLimiter(account.Email, nil)
+			}
+			failures = append(failures, fmt.Errorf("xray: cannot add user %d", u.ID))
+			continue
+		}
+		x.owners.claim(u.ID, key)
+		applied = append(applied, u)
+		added++
 	}
-
+	hash := kernel.ComputeHash(nc, applied)
 	x.mu.Lock()
-	x.users = users
-	if x.sharedRealityLedgerEnabled() {
-		for _, user := range users {
-			x.sharedStatsUsers[user.ID] = struct{}{}
-		}
+	x.commitUsersLocked(applied, desired, added)
+	x.lastKernelHash = hash
+	if x.statsUsers == nil {
+		x.statsUsers = make(statsKeys)
 	}
+	x.statsUsers.add(applied)
 	x.mu.Unlock()
-	x.updateBandwidthLimits(users)
-
-	nlog.Core().Info("xray: users updated via UserManager", "added", added, "removed", removed, "total", len(users))
-	return
+	if len(toAdd) > 0 {
+		x.updateDispatcherLimits(applied)
+	}
+	return added, removed, errors.Join(failures...)
 }
 
 var _ kernel.Kernel = (*Xray)(nil)
@@ -751,6 +788,12 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 		}
 		mu.Account = account
 
+	case "hysteria":
+		account, err := (&hysteriaaccount.Account{Auth: u.UUID}).AsAccount()
+		if err != nil {
+			return nil, err
+		}
+		mu.Account = account
 	case "trojan":
 		mu.Account = &trojan.MemoryAccount{
 			Password: u.UUID,
@@ -765,7 +808,7 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 			if err != nil {
 				return nil, fmt.Errorf("decode SS2022 user key: %w", err)
 			}
-			if len(raw) != ss2022Methods[nc.Cipher].size {
+			if len(raw) != ss2022Methods[strings.ToLower(nc.Cipher)].size {
 				return nil, fmt.Errorf("invalid SS2022 key length for %s", nc.Cipher)
 			}
 			mu.Account = &ss2022.MemoryAccount{Key: raw}
@@ -792,13 +835,13 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 // parseCipherType maps a cipher name string to the xray CipherType enum.
 func parseCipherType(cipher string) (shadowsocks.CipherType, error) {
 	switch strings.ToLower(strings.TrimSpace(cipher)) {
-	case "aes-128-gcm":
+	case "aes-128-gcm", "aead_aes_128_gcm":
 		return shadowsocks.CipherType_AES_128_GCM, nil
-	case "aes-256-gcm":
+	case "aes-256-gcm", "aead_aes_256_gcm":
 		return shadowsocks.CipherType_AES_256_GCM, nil
-	case "chacha20-ietf-poly1305", "chacha20-poly1305":
+	case "chacha20-ietf-poly1305", "chacha20-poly1305", "aead_chacha20_poly1305":
 		return shadowsocks.CipherType_CHACHA20_POLY1305, nil
-	case "xchacha20-ietf-poly1305", "xchacha20-poly1305":
+	case "xchacha20-ietf-poly1305", "xchacha20-poly1305", "aead_xchacha20_poly1305":
 		return shadowsocks.CipherType_XCHACHA20_POLY1305, nil
 	case "none", "plain":
 		return shadowsocks.CipherType_UNKNOWN, fmt.Errorf("unsupported shadowsocks cipher %q", cipher)
@@ -826,17 +869,155 @@ func hexEncode(dst, src []byte) {
 	}
 }
 
-// ensureGeoData downloads geo databases when routes reference geoip/geosite.
-func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
-	needIP, needSite := kernel.NeedsGeoIP(nc.Routes), kernel.NeedsGeoSite(nc.Routes)
-	if !needIP && !needSite {
-		return
+type partialStartError int
+
+func (e partialStartError) Error() string {
+	return fmt.Sprintf("xray: VLESS started with a valid subset, skipped %d invalid or duplicate accounts", int(e))
+}
+
+func (partialStartError) PartialStart() bool { return true }
+
+// The validator key is not necessarily the credential that a dispatcher
+// pins to a live link. In particular VLESS ignores two routing bytes, and
+// Shadowsocks 2022 indexes the hash of the fixed-width key.
+func authenticationKey(nc *model.NodeSpec, u model.UserSpec) (string, error) {
+	if u.ID <= 0 || u.UUID == "" {
+		return "", fmt.Errorf("xray: invalid account for user %d", u.ID)
 	}
+	switch nc.Protocol {
+	case "vless", "vmess":
+		id, err := uuid.ParseString(u.UUID)
+		if err != nil {
+			return "", fmt.Errorf("xray: invalid UUID for user %d", u.ID)
+		}
+		if nc.Protocol == "vless" {
+			id = vless.ProcessUUID(id)
+		}
+		return string(id[:]), nil
+	case "trojan":
+		return string(trojanHexSha224(u.UUID)), nil
+	case "shadowsocks":
+		user, err := toMemoryUser(nc.Protocol, nc, u)
+		if err != nil {
+			return "", fmt.Errorf("xray: invalid shadowsocks account for user %d", u.ID)
+		}
+		switch account := user.Account.(type) {
+		case *shadowsocks.MemoryAccount:
+			return string(account.Key), nil
+		case *ss2022.MemoryAccount:
+			key := ss2022.DeriveUserPSKHash(account.Key)
+			return string(key[:]), nil
+		}
+		return "", errors.New("xray: unsupported shadowsocks account")
+	case "hysteria":
+		// The Hysteria validator has separate UUID and raw-string indexes.
+		if id, err := googleUUID.Parse(u.UUID); err == nil {
+			id[6], id[7] = 0, 0
+			return "id:" + string(id[:]), nil
+		}
+		return "auth:" + u.UUID, nil
+	case "socks", "http":
+		return u.UUID, nil
+	default:
+		return "", errors.New("xray: unsupported inbound protocol")
+	}
+}
+
+// Only successful validator operations change ownership. A failed removal
+// revokes dispatch permission but must not free a still-registered key.
+type authOwners struct {
+	byKey map[string]int
+	byID  map[int]string
+}
+
+func (a *authOwners) check(nc *model.NodeSpec, u model.UserSpec) (string, error) {
+	key, err := authenticationKey(nc, u)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := a.byID[u.ID]; ok {
+		return "", fmt.Errorf("xray: duplicate account for user %d", u.ID)
+	}
+	if owner, ok := a.byKey[key]; ok {
+		return "", fmt.Errorf("xray: duplicate authentication key for user %d, already registered to user %d", u.ID, owner)
+	}
+	return key, nil
+}
+
+func (a *authOwners) claim(uid int, key string) {
+	if a.byID == nil {
+		a.byID = make(map[int]string)
+		a.byKey = make(map[string]int)
+	}
+	a.byID[uid], a.byKey[key] = key, uid
+}
+
+func (a *authOwners) remove(uid int) {
+	if key, ok := a.byID[uid]; ok {
+		delete(a.byKey, key)
+		delete(a.byID, uid)
+	}
+}
+
+func prepareFullUsers(nc *model.NodeSpec, users []model.UserSpec, coldVLESS bool) ([]model.UserSpec, authOwners, error) {
+	if nc.Protocol == "hysteria" && nc.Version != 2 {
+		return nil, authOwners{}, errors.New("xray: unsupported hysteria version")
+	}
+	if len(users) == 0 {
+		return nil, authOwners{}, errors.New("xray: no valid users for inbound")
+	}
+	owners := authOwners{byID: make(map[int]string, len(users)), byKey: make(map[string]int, len(users))}
+	valid := make([]model.UserSpec, 0, len(users))
+	for _, u := range users {
+		key, err := owners.check(nc, u)
+		if err != nil {
+			if !coldVLESS {
+				return nil, authOwners{}, err
+			}
+			continue
+		}
+		owners.claim(u.ID, key)
+		valid = append(valid, u)
+	}
+	if len(valid) == 0 {
+		return nil, authOwners{}, errors.New("xray: no valid VLESS users for inbound")
+	}
+	return valid, owners, nil
+}
+
+func (x *Xray) ensureGeoData(nc *model.NodeSpec) error {
+	needIP, needSite := kernel.NeedsGeoIP(nc.Routes), kernel.NeedsGeoSite(nc.Routes)
+	x.mu.Lock()
+	if x.stopping != 0 {
+		x.mu.Unlock()
+		return context.Canceled
+	}
+	parent := x.lifecycleCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	if !needIP && !needSite {
+		x.mu.Unlock()
+		return parent.Err()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	x.geoCancel = cancel
+	x.mu.Unlock()
+	defer func() {
+		cancel()
+		x.mu.Lock()
+		x.geoCancel = nil
+		x.mu.Unlock()
+	}()
 	dir := x.cfg.GeoDataDir
-	if err := geodata.Ensure(dir, needIP, needSite, "xray"); err != nil {
+	err := geodata.EnsureContext(ctx, dir, needIP, needSite, "xray")
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
 		nlog.Core().Warn("geo database unavailable", "error", err)
 	}
-	os.Setenv("XRAY_LOCATION_ASSET", dir)
+	return os.Setenv("XRAY_LOCATION_ASSET", dir)
 }
 
 // marshalConfig builds the xray JSON config and returns the raw bytes.
@@ -861,135 +1042,172 @@ func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.Us
 	return data, nil
 }
 
-// startWithTimeout runs instance.Start() with a bounded deadline.
-func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
+// startWithTimeout owns cleanup on every error. A timed-out Start may
+// still hold statusLock, so its only Close must run off the caller's path.
+func startWithTimeout(inst interface {
+	Start() error
+	Close() error
+}, timeout time.Duration) error {
 	done := make(chan error, 1)
 	go func() { done <- inst.Start() }()
-
 	select {
 	case err := <-done:
 		if err != nil {
+			inst.Close()
 			return fmt.Errorf("start xray: %w", err)
 		}
 		return nil
 	case <-time.After(timeout):
-		go inst.Close()
-		return fmt.Errorf("start xray: timeout after %v", timeout)
+		go func() { <-done; inst.Close() }()
+		return fmt.Errorf("start xray: timeout after %v: %w", timeout, context.DeadlineExceeded)
 	}
 }
 
-// closeOld shuts down a previously running instance and its dispatcher.
-// Recycling happens in a background goroutine to prevent the main thread
-// from blocking on slow connection draining, enabling "hitless" reload.
-// The dispatcher leaves the draining set once the instance is closed.
-func (x *Xray) closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
-	if inst == nil {
-		x.removeDraining(ld)
-		return
-	}
-	go func() {
-		defer x.removeDraining(ld)
-		// 1. Drain connections gracefully (best effort, e.g. 5 minutes)
-		// We use a much longer timeout here than the default Stop() because
-		// it's running in background and doesn't block new user connections.
-		if ld != nil {
-			drainConns(ld, 5*time.Minute)
-		}
-		// 2. Hard close
-		inst.Close()
-		if ld != nil {
-			ld.ResetConns()
-		}
-		nlog.Core().Debug("xray: old instance recycled")
-	}()
-}
-
-// drainConns waits up to timeout for the dispatcher's active connections to
-// reach zero. Used only during graceful Stop, not during hot-reload.
-func drainConns(ld *LimitDispatcher, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if ld.connCount.Load() == 0 {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-// aggregateStats is a fallback path that reads xray's built-in stats counters
-// when LimitDispatcher is not available. Returns per-user cumulative traffic.
-// Must be called with x.mu held.
-func (x *Xray) aggregateStats() (map[int][2]int64, error) {
-	if x.sharedRealityLedgerEnabled() {
-		return x.aggregateSharedRealityStatsLocked(), nil
-	}
-	sm := x.instance.GetFeature(stats.ManagerType())
-	if sm == nil {
-		return nil, nil
-	}
-	mgr, ok := sm.(stats.Manager)
-	if !ok {
-		return nil, nil
-	}
-
-	traffic := make(map[int][2]int64)
-	for _, u := range x.users {
-		email := userEmail(u.ID)
-
-		var dUp, dDown int64
-		if c := mgr.GetCounter(fmt.Sprintf("user>>>%s>>>traffic>>>uplink", email)); c != nil {
-			dUp = c.Set(0)
-		}
-		if c := mgr.GetCounter(fmt.Sprintf("user>>>%s>>>traffic>>>downlink", email)); c != nil {
-			dDown = c.Set(0)
-		}
-
-		if dUp > 0 || dDown > 0 {
-			cum := x.cumTraffic[u.ID]
-			cum[0] += dUp
-			cum[1] += dDown
-			x.cumTraffic[u.ID] = cum
-		}
-
-		if cum := x.cumTraffic[u.ID]; cum[0] > 0 || cum[1] > 0 {
-			traffic[u.ID] = cum
-		}
-	}
-	return traffic, nil
-}
-
-// updateBandwidthLimits configures the patched xray-core bandwidth feature
-// with per-user speed limits in bytes per second.
-func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
+// Remove just the revoked accounts. Resetting the entire manager briefly
+// bypasses limits for unrelated Vision connections racing an update.
+func (x *Xray) removeBandwidthLimits(removed []model.UserSpec) {
+	x.discardStagedUsers(removed)
 	x.mu.Lock()
 	inst := x.instance
-	fn := x.speedLimitFunc
-	currentUsers := x.users
 	x.mu.Unlock()
 	if inst == nil {
 		return
 	}
-	feat := inst.GetFeature(featurebandwidth.ManagerType())
-	if feat == nil {
-		return
-	}
-	bm, ok := feat.(featurebandwidth.Manager)
-	if !ok {
-		return
-	}
-	bm.Reset()
-	if users == nil {
-		users = currentUsers
-	}
-	for _, u := range users {
-		email := userEmail(u.ID)
-		if fn != nil {
-			bm.SetUserLimiter(email, fn(u.UUID))
-			continue
+	if bm, ok := inst.GetFeature(featurebandwidth.ManagerType()).(featurebandwidth.Manager); ok {
+		for _, u := range removed {
+			bm.SetUserLimiter(userEmail(u.ID), nil)
 		}
-		bps := int64(u.SpeedLimit) * 1_000_000 / 8
-		bm.SetUserLimit(email, bps)
 	}
+}
+
+// A speculative UUID lookup might resolve to a rejected candidate or to
+// the incumbent during an ownership transfer. Bind those users from their
+// own applied speeds until the authoritative snapshot has been published.
+func provisionalUUIDs(nc *model.NodeSpec, previous, desired, binding []model.UserSpec) map[string]bool {
+	if len(binding) == 0 || (len(previous) == 0 && len(desired) == len(binding)) {
+		return nil
+	}
+	// Compare the same identifiers the validator uses. In particular
+	// VLESS aliases can differ in the two route bytes of a UUID.
+	keyFor := func(u model.UserSpec) string {
+		if nc != nil {
+			if key, err := authenticationKey(nc, u); err == nil {
+				return key
+			}
+		}
+		return u.UUID
+	}
+	sources := make(map[string]int, len(previous)+len(desired))
+	for _, source := range [][]model.UserSpec{previous, desired} {
+		for _, u := range source {
+			key := keyFor(u)
+			if uid, ok := sources[key]; ok && uid != u.ID {
+				sources[key] = 0 // multiple possible owners
+			} else {
+				sources[key] = u.ID
+			}
+		}
+	}
+	var ambiguous map[string]bool
+	for _, u := range binding {
+		if sources[keyFor(u)] != u.ID {
+			if ambiguous == nil {
+				ambiguous = make(map[string]bool)
+			}
+			ambiguous[u.UUID] = true
+		}
+	}
+	return ambiguous
+}
+
+// Commit the successful subset and leave retained, unchanged buckets alone.
+// In particular a rejected addition never causes another user's UUID to be
+// looked up in the speculative snapshot. Called with mu and lifecycleMu held.
+func (x *Xray) commitUsersLocked(applied, desired []model.UserSpec, prebound int) {
+	previous := make(map[int]model.UserSpec, len(x.users))
+	for _, u := range x.users {
+		previous[u.ID] = u
+	}
+	var changed []model.UserSpec
+	// Successful additions occupy the suffix and were bound before AddUser.
+	for _, u := range applied[:len(applied)-prebound] {
+		if old, ok := previous[u.ID]; !ok || old.UUID != u.UUID || old.SpeedLimit != u.SpeedLimit {
+			changed = append(changed, u)
+		}
+	}
+	if len(changed) != 0 {
+		x.configureBandwidth(x.instance, x.speedLimitFunc, changed, provisionalUUIDs(x.nodeConfig, x.users, desired, changed))
+	}
+	x.users = applied
+}
+
+func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if users == nil {
+		users = x.users
+	}
+	x.configureBandwidth(x.instance, x.speedLimitFunc, users, nil)
+}
+
+func bandwidthManager(inst *xrayCore.Instance) featurebandwidth.Manager {
+	if inst == nil {
+		return nil
+	}
+	bm, _ := inst.GetFeature(featurebandwidth.ManagerType()).(featurebandwidth.Manager)
+	return bm
+}
+
+func (x *Xray) discardStagedUsers(users []model.UserSpec) {
+	if x.discardBucket != nil {
+		for _, u := range users {
+			if u.SpeedLimit > 0 {
+				x.discardBucket(u.ID, u.UUID)
+			}
+		}
+	}
+}
+
+func (x *Xray) configureBandwidth(inst *xrayCore.Instance, fn func(string) *rate.Limiter, users []model.UserSpec, provisional map[string]bool) (staged []model.UserSpec) {
+	bm := bandwidthManager(inst)
+	for _, u := range users {
+		if x.bindBandwidth(bm, fn, u, provisional[u.UUID]) {
+			staged = append(staged, u)
+		}
+	}
+	return staged
+}
+
+// Under lifecycleMu. A writer retains its first bucket pointer for its
+// whole lifetime. Stage the same bucket that UpdateBuckets will publish.
+func (x *Xray) bindBandwidth(bm featurebandwidth.Manager, lookup func(string) *rate.Limiter, u model.UserSpec, provisional bool) (staged bool) {
+	if bm == nil {
+		return false
+	}
+	var bucket *rate.Limiter
+	if u.SpeedLimit > 0 {
+		if lookup != nil && !provisional {
+			bucket = lookup(u.UUID)
+		}
+		if x.stageBucket != nil && x.discardBucket != nil {
+			// Pre-revocation can hide the previous UUID owner from the
+			// dispatcher while the published snapshot still points to it.
+			// Only the tracker can verify UID, UUID and speed together.
+			published := bucket
+			bucket = x.stageBucket(u.ID, u.UUID, int64(u.SpeedLimit))
+			staged = bucket != nil && bucket != published
+		}
+		if bucket == nil {
+			// Compatibility for kernels without a staging provider.
+			// A stale or missing snapshot must not let the first writer
+			// select the unlimited path. Use the applied owner's rate.
+			const bytesPerMbps = 1_000_000 / 8
+			bps := min(u.SpeedLimit, math.MaxInt/bytesPerMbps) * bytesPerMbps
+			bucket = rate.NewLimiter(rate.Limit(bps), bps)
+		}
+	}
+	bm.SetUserLimiter(userEmail(u.ID), bucket)
+	return staged
 }
 
 // updateDispatcherLimits configures the LimitDispatcher with the current user
@@ -1029,27 +1247,6 @@ func (x *Xray) drainingDispatchersLocked() []*LimitDispatcher {
 	return dispatchers
 }
 
-// addDrainingLocked records the dispatcher of an instance handed to closeOld.
-// Must be called with x.mu held.
-func (x *Xray) addDrainingLocked(ld *LimitDispatcher) {
-	if ld == nil {
-		return
-	}
-	if x.drainingLDs == nil {
-		x.drainingLDs = make(map[*LimitDispatcher]struct{})
-	}
-	x.drainingLDs[ld] = struct{}{}
-}
-
-func (x *Xray) removeDraining(ld *LimitDispatcher) {
-	if ld == nil {
-		return
-	}
-	x.mu.Lock()
-	delete(x.drainingLDs, ld)
-	x.mu.Unlock()
-}
-
 // syncDrainingDispatchers installs the current user set on dispatchers of
 // instances that are still draining, so a user removed (or re-keyed) after
 // its instance was replaced loses those connections as well. Users that stay
@@ -1061,7 +1258,19 @@ func syncDrainingDispatchers(dispatchers []*LimitDispatcher, current *LimitDispa
 		if ld == nil || ld == current {
 			continue
 		}
-		ld.UpdateLimits(dispatcherUserSet(users, ld.credentialFunc(), enforceDeviceLimit))
+		// The old inbound has no new accounts. Never rehabilitate an
+		// old authenticated session when a UID is removed and later reused.
+		ld.mu.RLock()
+		previous := ld.identities
+		credentialOf := ld.credentialOf
+		ld.mu.RUnlock()
+		kept := make([]model.UserSpec, 0, len(previous))
+		for _, u := range users {
+			if identity, ok := previous[u.ID]; ok && identity.uuid == u.UUID {
+				kept = append(kept, u)
+			}
+		}
+		ld.installUsers(dispatcherUserSet(kept, credentialOf, enforceDeviceLimit))
 	}
 }
 
@@ -1092,24 +1301,26 @@ func credentialFor(nc *model.NodeSpec) func(uuid string) string {
 // dispatcherUserSet builds the LimitDispatcher maps for users. Both the
 // stats email and the UUID map to the user ID; credentialOf (nil means
 // normalizeCredential) pins the credential each email must present.
-func dispatcherUserSet(users []model.UserSpec, credentialOf func(uuid string) string, enforceDeviceLimit bool) (emailToUID, deviceLimits map[string]int, credentials map[string]string) {
+func dispatcherUserSet(users []model.UserSpec, credentialOf func(uuid string) string, enforceDeviceLimit bool) (emailToUID, deviceLimits map[string]int, credentials map[string]string, identities map[int]admissionIdentity) {
 	if credentialOf == nil {
 		credentialOf = normalizeCredential
 	}
 	emailToUID = make(map[string]int, len(users)*2)
 	deviceLimits = make(map[string]int)
 	credentials = make(map[string]string, len(users))
+	identities = make(map[int]admissionIdentity, len(users))
 	for _, u := range users {
 		email := userEmail(u.ID)
 		emailToUID[email] = u.ID
 		emailToUID[u.UUID] = u.ID
 		credentials[email] = credentialOf(u.UUID)
+		identities[u.ID] = admissionIdentity{uuid: u.UUID, plan: u.DeviceLimit}
 		if enforceDeviceLimit && u.DeviceLimit > 0 {
 			deviceLimits[email] = u.DeviceLimit
 			deviceLimits[u.UUID] = u.DeviceLimit
 		}
 	}
-	return emailToUID, deviceLimits, credentials
+	return emailToUID, deviceLimits, credentials, identities
 }
 
 func (x *Xray) configureDispatcher(ld *LimitDispatcher, nc *model.NodeSpec, users []model.UserSpec) {
@@ -1117,8 +1328,11 @@ func (x *Xray) configureDispatcher(ld *LimitDispatcher, nc *model.NodeSpec, user
 		return
 	}
 	credentialOf := credentialFor(nc)
+	ld.mu.Lock()
+	ld.ledger = &x.ledger
+	ld.mu.Unlock()
 	ld.setCredentialFunc(credentialOf)
-	ld.UpdateLimits(dispatcherUserSet(users, credentialOf, x.cfg.DeviceLimitEnforce))
+	ld.installUsers(dispatcherUserSet(users, credentialOf, x.cfg.DeviceLimitEnforce))
 	if x.audit != nil {
 		logger := ld.auditLog()
 		if logger == nil {

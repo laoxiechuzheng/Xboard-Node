@@ -39,7 +39,7 @@ func TestQUICSNIWhitelist(t *testing.T) {
 				t.Fatal(err)
 			}
 			capture := &hysteria2AuditCapture{}
-			node := &model.NodeSpec{NodeID: 7, Protocol: protocol, ServerPort: port, ServerName: "hy2.test"}
+			node := &model.NodeSpec{ListenIP: "127.0.0.1", NodeID: 7, Protocol: protocol, ServerPort: port, ServerName: "hy2.test"}
 			if protocol == "hysteria2" {
 				node.Obfs, node.ObfsPassword = "salamander", "test-only-obfs-password"
 			}

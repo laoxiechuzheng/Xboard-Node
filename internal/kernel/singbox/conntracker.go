@@ -2,18 +2,23 @@ package singbox
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	R "github.com/sagernet/sing-box/route/rule"
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/uot"
 	"golang.org/x/time/rate"
 
 	"github.com/cedar2025/xboard-node/internal/audit"
@@ -24,8 +29,11 @@ import (
 // continues writing to the same counters and IP references as its successor.
 // Grants and connection indexes belong only to the individual ConnTracker.
 type accounting struct {
-	statsMu sync.RWMutex
-	users   map[int]*userStats
+	copies     atomic.Int64
+	idle       chan struct{}
+	statsMu    sync.RWMutex
+	users      map[int]*userStats
+	deviceGate atomic.Pointer[func(uuid string) (limit int, hardCapMode bool, onReject func())]
 
 	globalMu         sync.RWMutex
 	globalDevices    map[int]map[string]bool
@@ -33,7 +41,44 @@ type accounting struct {
 }
 
 func newAccounting() *accounting {
-	return &accounting{users: make(map[int]*userStats)}
+	return &accounting{users: make(map[int]*userStats), idle: make(chan struct{}, 1)}
+}
+
+// Count the relay until the core has finished its copies, independently
+// of the tracked socket lifetime. Register before testing suspension so
+// Stop cannot observe zero between the admission check and registration.
+func (t *ConnTracker) beginCopy() bool {
+	t.copies.Add(1)
+	if t.suspended.Load() {
+		t.endCopy()
+		return false
+	}
+	return true
+}
+
+func (a *accounting) endCopy() {
+	if a.copies.Add(-1) == 0 {
+		select {
+		case a.idle <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (a *accounting) waitCopies(deadline time.Time) {
+	if a == nil || a.copies.Load() == 0 {
+		return
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for a.copies.Load() > 0 {
+		select {
+		case <-a.idle:
+		case <-timer.C:
+			nlog.Core().Warn("singbox: timed out waiting for final copy counters", "pending", a.copies.Load())
+			return
+		}
+	}
 }
 
 // ─── Per-user statistics ────────────────────────────────────────────────────
@@ -45,9 +90,49 @@ type userStats struct {
 	upload   atomic.Int64
 	download atomic.Int64
 
+	// statsMu protects grant counts across all generations and retirement.
+	grants      int
+	idleSamples int
+	last        [2]int64
+	retired     atomic.Bool
+	ledger      *accounting
+	uid         int
+
 	mu        sync.RWMutex   // RWMutex for concurrent reads
 	ips       map[string]int // sourceIP → refcount (number of active conns from that IP)
 	connCount int            // total active connections
+}
+
+func (a *accounting) statsLocked(uid int) *userStats {
+	us := a.users[uid]
+	if us == nil {
+		us = &userStats{ips: make(map[string]int), ledger: a, uid: uid}
+		a.users[uid] = us
+	}
+	return us
+}
+
+// An unwrapped I/O callback can finish after Close and the last sample.
+// Retirement subtracts only the reported totals. Forward any later bytes
+// under statsMu, including when the same UID already has a fresh grant.
+func (u *userStats) record(counter *atomic.Int64, n int64) {
+	counter.Add(n)
+	if !u.retired.Load() {
+		return
+	}
+	a := u.ledger
+	a.statsMu.Lock()
+	if u.retired.Load() {
+		if delta := counter.Swap(0); delta > 0 {
+			current := a.statsLocked(u.uid)
+			if counter == &u.upload {
+				current.upload.Add(delta)
+			} else {
+				current.download.Add(delta)
+			}
+		}
+	}
+	a.statsMu.Unlock()
 }
 
 // addConn registers a new connection from sourceIP.
@@ -77,7 +162,7 @@ func (u *userStats) removeConn(sourceIP string) {
 func (u *userStats) online() (map[string]bool, int) {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
-	if u.connCount == 0 {
+	if u.connCount == 0 && len(u.ips) == 0 {
 		return nil, 0
 	}
 	ips := make(map[string]bool, len(u.ips))
@@ -116,12 +201,14 @@ var nextGrantGeneration atomic.Uint64
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
 	*accounting
-	active    atomic.Int64 // local to this generation, for graceful drain
-	suspended atomic.Bool
-	usersMu   sync.RWMutex
-	uuidMap   map[string]userGrant     // Immutable after publication, shared with AnyTLS authenticators
-	idUUID    map[int]string           // userID → UUID (naive authenticates by user ID)
-	connMap   map[string]*trackedEntry // connID → live TCP conn (force-close + idle janitor)
+	active      atomic.Int64 // local to this generation, for graceful drain
+	packetMu    sync.RWMutex
+	packetRules []adapter.Rule
+	suspended   atomic.Bool
+	usersMu     sync.RWMutex
+	uuidMap     map[string]userGrant     // Immutable after publication, shared with AnyTLS authenticators
+	idUUID      map[int]string           // userID → UUID (naive authenticates by user ID)
+	connMap     map[string]*trackedEntry // connID → live TCP conn (force-close + idle janitor)
 
 	// userConns indexes every live TCP and UDP connection of a known user by
 	// the UUID it authenticated with, so removing or replacing that UUID cuts
@@ -250,6 +337,9 @@ func (t *ConnTracker) setUserMapLocked(m map[string]int) []userConn {
 	t.uuidMap = make(map[string]userGrant, len(m))
 	t.idUUID = make(map[int]string, len(m))
 	t.statsMu.Lock()
+	for _, grant := range previous {
+		t.users[grant.id].grants--
+	}
 	for uuid, uid := range m {
 		if uuid == "" || uid <= 0 {
 			continue
@@ -267,9 +357,9 @@ func (t *ConnTracker) setUserMapLocked(m map[string]int) []userConn {
 		}
 		t.uuidMap[uuid] = grant
 		t.idUUID[uid] = uuid
-		if _, ok := t.users[uid]; !ok {
-			t.users[uid] = &userStats{ips: make(map[string]int)}
-		}
+		us := t.statsLocked(uid)
+		us.grants++
+		us.idleSamples = 0
 	}
 	t.statsMu.Unlock()
 	// Revoked connections leave the index here, under the lock, so a later
@@ -388,7 +478,7 @@ func (t *accounting) UpdateGlobalDevices(users map[int][]string) {
 	for uid, ips := range users {
 		m := make(map[string]bool, len(ips))
 		for _, ip := range ips {
-			m[ip] = true
+			m[normalizeSourceIP(ip)] = true
 		}
 		t.globalDevices[uid] = m
 	}
@@ -424,7 +514,7 @@ func (t *ConnTracker) RoutedConnection(
 		_ = conn.Close()
 		return conn
 	}
-	sourceIP := metadata.Source.Addr.String()
+	sourceIP := metadata.Source.Addr.Unmap().String()
 
 	t.usersMu.RLock()
 	uuid, grant, us := t.resolveUserLocked(ctx, metadata)
@@ -502,7 +592,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		_ = conn.Close()
 		return conn
 	}
-	sourceIP := metadata.Source.Addr.String()
+	sourceIP := metadata.Source.Addr.Unmap().String()
 
 	t.usersMu.RLock()
 	uuid, grant, us := t.resolveUserLocked(ctx, metadata)
@@ -542,6 +632,11 @@ func (t *ConnTracker) RoutedPacketConnection(
 		limiter:    lim,
 		ctx:        ctx,
 	}
+	// The core may route UoT on a placeholder, before reading any real
+	// destination. Keep the immutable inbound identity for per-message rules.
+	if metadata.Network == N.NetworkUDP || metadata.Domain == uot.LegacyMagicAddress || metadata.Domain == uot.MagicAddress || metadata.Destination.Addr.IsUnspecified() {
+		tc.metadata = &metadata
+	}
 	if us != nil {
 		t.usersMu.Lock()
 		registered := t.registerLocked(uuid, grant, connID, tc)
@@ -557,30 +652,51 @@ func (t *ConnTracker) RoutedPacketConnection(
 	return tc
 }
 
+// Inbound metadata already separates the port. Panel snapshots may carry
+// either a bare IP or host:port. Unmap both sources before comparison.
+func normalizeSourceIP(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		addr = host
+	}
+	if ip, err := netip.ParseAddr(addr); err == nil {
+		return ip.Unmap().String()
+	}
+	return addr
+}
+
 // Reserve a local reference in the same critical section as admission so
 // concurrent connections on two generations see one another.
 func (t *ConnTracker) admitDevice(us *userStats, uuid string, uid int, ip string) bool {
 	if us == nil {
 		return true
 	}
+	us.mu.Lock()
 	var limit int
-	if lookup := t.deviceLimitFunc.Load(); lookup != nil {
+	var hardCap bool
+	var onReject func()
+	if gate := t.deviceGate.Load(); gate != nil {
+		limit, hardCap, onReject = (*gate)(uuid)
+	} else if lookup := t.deviceLimitFunc.Load(); lookup != nil && *lookup != nil {
 		if n, ok := (*lookup)(uuid); ok {
 			limit = n
 		}
 	}
-	if limit > 0 {
-		us.mu.Lock()
-		if t.checkDeviceGateLocked(us, uid, ip, limit) {
+	if limit > 0 && us.ips[ip] == 0 {
+		if hardCap && len(us.ips) >= limit {
 			us.mu.Unlock()
-			nlog.Core().Info("singbox: device limit gate-keep, rejecting connection", "user", uuid, "ip", ip, "limit", limit)
+			if onReject != nil {
+				onReject()
+			}
 			return false
 		}
-		us.addConnLocked(ip)
-		us.mu.Unlock()
-	} else {
-		us.addConn(ip)
+		if !hardCap && t.checkDeviceGateLocked(us, uid, ip, limit) {
+			us.mu.Unlock()
+			nlog.Core().Info("singbox: device limit gate-keep, rejecting connection", "uid", uid)
+			return false
+		}
 	}
+	us.addConnLocked(ip)
+	us.mu.Unlock()
 	t.active.Add(1)
 	return true
 }
@@ -651,23 +767,46 @@ func formatInt36(n int64) string {
 // GetUserTraffic returns per-user cumulative traffic and alive IPs.
 // This is O(users), not O(connections).
 func (t *accounting) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int) {
-	t.statsMu.RLock()
+	t.statsMu.Lock()
+	defer t.statsMu.Unlock()
 	traffic = make(map[int][2]int64, len(t.users))
 	aliveIPs = make(map[int]map[string]bool, len(t.users))
 	for uid, us := range t.users {
-		up := us.upload.Load()
-		down := us.download.Load()
-		if up > 0 || down > 0 {
-			traffic[uid] = [2]int64{up, down}
+		total := [2]int64{us.upload.Load(), us.download.Load()}
+		if total != [2]int64{} {
+			traffic[uid] = total
 		}
-
 		ips, n := us.online()
 		if ips != nil {
 			aliveIPs[uid] = ips
 		}
 		connCount += n
+		if us.grants != 0 || n != 0 || ips != nil || us.last != total {
+			us.last, us.idleSamples = total, 0
+			continue
+		}
+		us.idleSamples++
+		if us.idleSamples <= 2 {
+			continue
+		}
+
+		// Recheck after publishing the flag: a concurrent final counter
+		// either postpones retirement or forwards its bytes via record.
+		us.retired.Store(true)
+		if us.upload.Load() != total[0] || us.download.Load() != total[1] {
+			us.retired.Store(false)
+			us.idleSamples = 0
+			continue
+		}
+		us.upload.Add(-total[0])
+		us.download.Add(-total[1])
+		delete(t.users, uid)
+		if total != [2]int64{} {
+			// Reset Tracker.lastSeen before a fast re-add whose new totals
+			// might already exceed the old cumulative counters.
+			traffic[uid] = [2]int64{}
+		}
 	}
-	t.statsMu.RUnlock()
 	return
 }
 
@@ -772,75 +911,82 @@ func (t *ConnTracker) removeConnRef(uuid, connID string) {
 
 // ─── trackedConn (TCP) ──────────────────────────────────────────────────────
 
-// RateLimitedWriter wraps a Writer with non-blocking rate limiting.
-// Uses AllowN for instant checks and context-aware waiting when needed.
+// Wait for at most one burst, retrying a concurrent downward adjustment.
+func waitChunk(ctx context.Context, lim *rate.Limiter, remaining int64) (int, error) {
+	for {
+		burst := lim.Burst()
+		if burst <= 0 {
+			return 0, errors.New("rate limiter has no burst capacity")
+		}
+		chunk := int(min(remaining, int64(burst)))
+		err := lim.WaitN(ctx, chunk)
+		if err != nil && ctx.Err() == nil && lim.Burst() < chunk {
+			continue
+		}
+		return chunk, err
+	}
+}
+
+// UDP datagrams and zero-copy counts must stay whole. Only their token
+// reservations are split, never the packet or its accounting callback.
+func waitBytes(ctx context.Context, lim *rate.Limiter, n int64) error {
+	if lim == nil {
+		return nil
+	}
+	for n > 0 {
+		chunk, err := waitChunk(ctx, lim, n)
+		if err != nil {
+			return err
+		}
+		n -= int64(chunk)
+	}
+	return nil
+}
+
+func writeLimited(ctx context.Context, lim *rate.Limiter, dst io.Writer, b []byte) (int, error) {
+	if lim == nil || len(b) == 0 {
+		return dst.Write(b)
+	}
+	written := 0
+	for written < len(b) {
+		chunk, err := waitChunk(ctx, lim, int64(len(b)-written))
+		if err != nil {
+			return written, err
+		}
+		n, err := dst.Write(b[written : written+chunk])
+		written += n
+		if err != nil {
+			return written, err
+		}
+		if n != chunk {
+			return written, io.ErrShortWrite
+		}
+	}
+	return written, nil
+}
+
+// RateLimitedWriter wraps a Writer with context-aware rate limiting.
 type RateLimitedWriter struct {
 	writer  io.Writer
 	limiter *rate.Limiter
 	ctx     context.Context
 }
 
-// Write implements io.Writer with rate limiting.
 func (w *RateLimitedWriter) Write(b []byte) (int, error) {
-	// Truncate to burst size
-	if burst := w.limiter.Burst(); len(b) > burst {
-		b = b[:burst]
-	}
-
-	// Fast path: check if tokens available (non-blocking)
-	if w.limiter.AllowN(time.Now(), len(b)) {
-		return w.writer.Write(b)
-	}
-
-	// Slow path: wait for tokens with context cancellation support
-	resv := w.limiter.ReserveN(time.Now(), len(b))
-	if delay := resv.Delay(); delay > 0 {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			// Tokens available, proceed
-		case <-w.ctx.Done():
-			resv.Cancel()
-			return 0, w.ctx.Err()
-		}
-	}
-
-	return w.writer.Write(b)
+	return writeLimited(w.ctx, w.limiter, w.writer, b)
 }
 
-// RateLimitedReadCloser wraps a Reader with non-blocking rate limiting.
+// RateLimitedReadCloser wraps a Reader with context-aware rate limiting.
 type RateLimitedReadCloser struct {
 	reader  io.Reader
 	limiter *rate.Limiter
 	ctx     context.Context
 }
 
-// Read implements io.Reader with rate limiting.
 func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
-	// Truncate to burst size
-	if burst := r.limiter.Burst(); len(b) > burst {
-		b = b[:burst]
-	}
-
 	n, err := r.reader.Read(b)
-	if n > 0 && r.limiter != nil {
-		// Fast path: check if tokens available
-		if !r.limiter.AllowN(time.Now(), n) {
-			// Slow path: wait with context cancellation
-			resv := r.limiter.ReserveN(time.Now(), n)
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-r.ctx.Done():
-					resv.Cancel()
-					return n, r.ctx.Err()
-				}
-			}
-		}
+	if waitErr := waitBytes(r.ctx, r.limiter, int64(n)); waitErr != nil {
+		return n, waitErr
 	}
 	return n, err
 }
@@ -856,39 +1002,20 @@ type trackedConn struct {
 	limiter  *rate.Limiter
 	entry    *trackedEntry // nil for connections created before the idle janitor existed
 	ctx      context.Context
-	closed   atomic.Bool
+	release  sync.Once
 }
 
 func (c *trackedConn) Read(b []byte) (int, error) {
 	if c.entry != nil {
 		c.entry.touch()
 	}
-	if c.limiter != nil {
-		if burst := c.limiter.Burst(); len(b) > burst {
-			b = b[:burst]
-		}
-	}
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		if c.us != nil {
-			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
+			c.us.record(&c.us.upload, int64(n))
 		}
-		if c.limiter != nil {
-			// Non-blocking rate limiting
-			if !c.limiter.AllowN(time.Now(), n) {
-				resv := c.limiter.ReserveN(time.Now(), n)
-				if delay := resv.Delay(); delay > 0 {
-					timer := time.NewTimer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						// Tokens available
-					case <-c.ctx.Done():
-						resv.Cancel()
-						return n, c.ctx.Err()
-					}
-				}
-			}
+		if waitErr := waitBytes(c.ctx, c.limiter, int64(n)); waitErr != nil {
+			return n, waitErr
 		}
 	}
 	return n, err
@@ -898,43 +1025,21 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 	if c.entry != nil {
 		c.entry.touch()
 	}
-	// Apply rate limiting before write
-	if c.limiter != nil {
-		if burst := c.limiter.Burst(); len(b) > burst {
-			b = b[:burst]
-		}
-		// Non-blocking check first
-		if !c.limiter.AllowN(time.Now(), len(b)) {
-			resv := c.limiter.ReserveN(time.Now(), len(b))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-					return 0, c.ctx.Err()
-				}
-			}
-		}
-	}
-
-	n, err := c.Conn.Write(b)
+	n, err := writeLimited(c.ctx, c.limiter, c.Conn, b)
 	if n > 0 && c.us != nil {
-		c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
+		c.us.record(&c.us.download, int64(n))
 	}
 	return n, err
 }
 
 func (c *trackedConn) Close() error {
-	if c.closed.CompareAndSwap(false, true) {
+	c.release.Do(func() {
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 			c.tracker.active.Add(-1)
 		}
 		c.tracker.removeConnRef(c.uuid, c.connID)
-	}
+	})
 	return c.Conn.Close()
 }
 
@@ -945,35 +1050,12 @@ func (c *trackedConn) kick() {
 // makeCountFunc builds a CountFunc for zero-copy byte counting via sing's
 // ReadCounter/WriteCounter unwrap interfaces.
 func (c *trackedConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
-	// sing-box may bypass Read/Write via UnwrapReader/UnwrapWriter, so the
-	// idle timer must also be refreshed from the CountFunc data path.
-	if c.limiter == nil {
-		return func(n int64) {
-			counter.Add(n)
-			if c.entry != nil {
-				c.entry.touch()
-			}
-		}
-	}
 	return func(n int64) {
-		counter.Add(n)
+		c.us.record(counter, n)
 		if c.entry != nil {
 			c.entry.touch()
 		}
-		// Non-blocking rate limiting with context cancellation
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-				}
-			}
-		}
+		_ = waitBytes(c.ctx, c.limiter, n)
 	}
 }
 
@@ -997,8 +1079,87 @@ func (c *trackedConn) WriterReplaceable() bool { return true }
 
 // ─── trackedPacketConn (UDP / QUIC) ─────────────────────────────────────────
 
+// Derive the default restricted set from the renderer. This guard only
+// re-evaluates policy for literal restricted IPs, never outbound next hops.
+var restrictedTargets = func() []netip.Prefix {
+	var networks []netip.Prefix
+	for _, rule := range buildRoutes(nil, nil, nil)["rules"].([]M) {
+		cidrs, _ := rule["ip_cidr"].([]string)
+		for _, cidr := range cidrs {
+			networks = append(networks, netip.MustParsePrefix(cidr))
+		}
+	}
+	return networks
+}()
+
+func (t *ConnTracker) suspend() {
+	t.suspended.Store(true)
+	// Wait for existing matches before the router closes any rule set.
+	t.packetMu.Lock()
+	t.packetRules = nil
+	t.packetMu.Unlock()
+}
+
+func (c *trackedPacketConn) blocked(dest singM.Socksaddr) bool {
+	addr := dest.Addr.Unmap()
+	if !addr.IsValid() && dest.Fqdn != "" {
+		addr, _ = netip.ParseAddr(dest.Fqdn)
+		addr = addr.Unmap()
+	}
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.WithZone("")
+	for _, network := range restrictedTargets {
+		if network.Contains(addr) {
+			// Port zero is meaningful only as the outer UoT placeholder.
+			if dest.Port == 0 || c.metadata == nil {
+				return true
+			}
+			md := *c.metadata
+			md.Network = N.NetworkUDP
+			md.Destination = singM.Socksaddr{Addr: addr, Port: dest.Port}
+			md.DestinationAddresses = nil
+			md.Domain = ""
+			md.IPVersion = 6
+			if addr.Is4() {
+				md.IPVersion = 4
+			}
+			// Evaluate the core's actual ordered rules, including local and
+			// panel overrides. An allow via some other proxy must not turn
+			// into a direct connection through this already-routed session.
+			c.tracker.packetMu.RLock()
+			defer c.tracker.packetMu.RUnlock()
+			for _, r := range c.tracker.packetRules {
+				md.ResetRuleCache()
+				if !r.Match(&md) {
+					continue
+				}
+				var tag string
+				switch action := r.Action().(type) {
+				case *R.RuleActionRoute:
+					tag = action.Outbound
+				case *R.RuleActionBypass:
+					if action.Outbound == "" {
+						continue
+					}
+					tag = action.Outbound
+				case *R.RuleActionReject, *R.RuleActionHijackDNS:
+					return true
+				default:
+					continue
+				}
+				return tag == "block" || tag == "" || (md.RouteOutbound != "" && tag != md.RouteOutbound)
+			}
+			return true
+		}
+	}
+	return false
+}
+
 type trackedPacketConn struct {
 	N.PacketConn
+	metadata *adapter.InboundContext
 	tracker  *ConnTracker
 	us       *userStats
 	userID   int
@@ -1007,73 +1168,68 @@ type trackedPacketConn struct {
 	uuid     string
 	limiter  *rate.Limiter
 	ctx      context.Context
-	closed   atomic.Bool
+	release  sync.Once
 }
 
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
+	if c.metadata != nil {
+		if !c.tracker.beginCopy() {
+			return singM.Socksaddr{}, net.ErrClosed
+		}
+		defer c.tracker.endCopy()
+	}
 	dest, err := c.PacketConn.ReadPacket(buffer)
 	if err == nil {
-		n := int64(buffer.Len())
-		if c.us != nil {
-			c.us.upload.Add(n) // 从入站读取 = 用户上传
-		}
-		if c.limiter != nil {
-			// Non-blocking rate limiting with context cancellation
-			if !c.limiter.AllowN(time.Now(), int(n)) {
-				resv := c.limiter.ReserveN(time.Now(), int(n))
-				if delay := resv.Delay(); delay > 0 {
-					timer := time.NewTimer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						// Tokens available
-					case <-c.ctx.Done():
-						resv.Cancel()
-						return dest, c.ctx.Err()
-					}
-				}
-			}
-		}
+		err = c.acceptPacket(buffer, dest)
 	}
 	return dest, err
 }
 
-func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr) error {
-	n := int64(buffer.Len())
+var errPacketDestinationBlocked = errors.New("singbox: prohibited packet destination")
 
-	// Apply rate limiting before write
-	if c.limiter != nil {
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-					return c.ctx.Err()
-				}
-			}
-		}
+func (c *trackedPacketConn) acceptPacket(b *buf.Buffer, dest singM.Socksaddr) error {
+	if c.blocked(dest) {
+		return errPacketDestinationBlocked
 	}
+	n := int64(b.Len())
+	if c.us != nil {
+		c.us.record(&c.us.upload, n)
+	}
+	return waitBytes(c.ctx, c.limiter, n)
+}
 
+func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr) error {
+	if c.metadata != nil {
+		if !c.tracker.beginCopy() {
+			buffer.Release()
+			return net.ErrClosed
+		}
+		defer c.tracker.endCopy()
+	}
+	if c.blocked(dest) {
+		buffer.Release()
+		return errPacketDestinationBlocked
+	}
+	n := int64(buffer.Len())
+	if err := waitBytes(c.ctx, c.limiter, n); err != nil {
+		buffer.Release()
+		return err
+	}
 	err := c.PacketConn.WritePacket(buffer, dest)
 	if err == nil && c.us != nil {
-		c.us.download.Add(n) // 向入站写入 = 用户下载
+		c.us.record(&c.us.download, n)
 	}
 	return err
 }
 
 func (c *trackedPacketConn) Close() error {
-	if c.closed.CompareAndSwap(false, true) {
+	c.release.Do(func() {
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 			c.tracker.active.Add(-1)
 		}
 		c.tracker.removeConnRef(c.uuid, c.connID)
-	}
+	})
 	return c.PacketConn.Close()
 }
 
@@ -1082,29 +1238,144 @@ func (c *trackedPacketConn) kick() {
 }
 
 func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
-	if c.limiter == nil {
-		return func(n int64) { counter.Add(n) }
-	}
 	return func(n int64) {
-		counter.Add(n)
-		// Non-blocking rate limiting with context cancellation
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-				}
-			}
-		}
+		c.us.record(counter, n)
+		_ = waitBytes(c.ctx, c.limiter, n)
 	}
 }
 
+// The UDP pump can report completion when only one direction has
+// finished. For routed packets keep the ownership of the buffer and the
+// byte count in the same operation. Do not expose a replaceable reader
+// or raw offload target. Explicit adapters preserve headroom, zero-copy
+// waits and batching while checking real destinations before handoff.
+type packetIO struct{ c *trackedPacketConn }
+
+func (p packetIO) Upstream() any                                      { return p.c }
+func (p packetIO) ReadPacket(b *buf.Buffer) (singM.Socksaddr, error)  { return p.c.ReadPacket(b) }
+func (p packetIO) WritePacket(b *buf.Buffer, d singM.Socksaddr) error { return p.c.WritePacket(b, d) }
+
+type guardedReadWaiter struct {
+	N.PacketReadWaiter
+	c *trackedPacketConn
+}
+
+func (p packetIO) CreateReadWaiter() (N.PacketReadWaiter, bool) {
+	raw, ok := bufio.CreatePacketReadWaiter(p.c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &guardedReadWaiter{raw, p.c}, true
+}
+
+func (w *guardedReadWaiter) WaitReadPacket() (*buf.Buffer, singM.Socksaddr, error) {
+	if !w.c.tracker.beginCopy() {
+		return nil, singM.Socksaddr{}, net.ErrClosed
+	}
+	defer w.c.tracker.endCopy()
+	b, d, err := w.PacketReadWaiter.WaitReadPacket()
+	if err == nil {
+		if err = w.c.acceptPacket(b, d); err != nil {
+			b.Release()
+			return nil, singM.Socksaddr{}, err
+		}
+	}
+	return b, d, err
+}
+
+type guardedBatchReader struct {
+	N.PacketBatchReadWaiter
+	c *trackedPacketConn
+}
+
+func (p packetIO) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	raw, ok := bufio.CreatePacketBatchReadWaiter(p.c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &guardedBatchReader{raw, p.c}, true
+}
+
+// Filter in place, retaining the original order of valid datagrams.
+func (c *trackedPacketConn) filterBatch(bs []*buf.Buffer, ds []singM.Socksaddr) (int, int64) {
+	if len(bs) != len(ds) {
+		buf.ReleaseMulti(bs)
+		return 0, 0
+	}
+	count := 0
+	var n int64
+	for i, b := range bs {
+		if c.blocked(ds[i]) {
+			b.Release()
+			continue
+		}
+		bs[count], ds[count] = b, ds[i]
+		n += int64(b.Len())
+		count++
+	}
+	return count, n
+}
+
+func (w *guardedBatchReader) WaitReadPackets() ([]*buf.Buffer, []singM.Socksaddr, error) {
+	if !w.c.tracker.beginCopy() {
+		return nil, nil, net.ErrClosed
+	}
+	defer w.c.tracker.endCopy()
+	bs, ds, err := w.PacketBatchReadWaiter.WaitReadPackets()
+	if err != nil {
+		return bs, ds, err
+	}
+	count, n := w.c.filterBatch(bs, ds)
+	if count == 0 {
+		return nil, nil, errPacketDestinationBlocked
+	}
+	if w.c.us != nil {
+		w.c.us.record(&w.c.us.upload, n)
+	}
+	if err = waitBytes(w.c.ctx, w.c.limiter, n); err != nil {
+		buf.ReleaseMulti(bs[:count])
+		return nil, nil, err
+	}
+	return bs[:count], ds[:count], nil
+}
+
+type guardedBatchWriter struct {
+	N.PacketBatchWriter
+	c *trackedPacketConn
+}
+
+func (p packetIO) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	raw, ok := bufio.CreatePacketBatchWriter(p.c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &guardedBatchWriter{raw, p.c}, true
+}
+func (w *guardedBatchWriter) WritePacketBatch(bs []*buf.Buffer, ds []singM.Socksaddr) error {
+	if !w.c.tracker.beginCopy() {
+		buf.ReleaseMulti(bs)
+		return net.ErrClosed
+	}
+	defer w.c.tracker.endCopy()
+	count, n := w.c.filterBatch(bs, ds)
+	if count == 0 {
+		return errPacketDestinationBlocked
+	}
+	if err := waitBytes(w.c.ctx, w.c.limiter, n); err != nil {
+		buf.ReleaseMulti(bs[:count])
+		return err
+	}
+	err := w.PacketBatchWriter.WritePacketBatch(bs[:count], ds[:count])
+	if err == nil && w.c.us != nil {
+		w.c.us.record(&w.c.us.download, n)
+	}
+	return err
+}
+
 func (c *trackedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc) {
+	if c.metadata != nil {
+		return packetIO{c}, nil
+	}
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
@@ -1112,6 +1383,9 @@ func (c *trackedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc)
 }
 
 func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
+	if c.metadata != nil {
+		return packetIO{c}, nil
+	}
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
@@ -1119,8 +1393,8 @@ func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc)
 }
 
 func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
-func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
+func (c *trackedPacketConn) ReaderReplaceable() bool { return c.metadata == nil }
 
 // sing unwraps replaceable packet writers before collecting counters.
 // Keep this layer until UnwrapPacketWriter hands it the download callback.
-func (c *trackedPacketConn) WriterReplaceable() bool { return c.us == nil }
+func (c *trackedPacketConn) WriterReplaceable() bool { return c.us == nil && c.metadata == nil }

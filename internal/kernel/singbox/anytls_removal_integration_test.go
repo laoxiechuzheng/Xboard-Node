@@ -428,7 +428,7 @@ func startAnyTLSRemovalKernel(t *testing.T, instance *SingBox, port int, users [
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = instance.Start(&model.NodeSpec{Protocol: "anytls", NodeID: 9, ServerPort: port, TLS: 1}, users, kernel.TLSCert{CertPEM: certificate, KeyPEM: key})
+	err = instance.Start(&model.NodeSpec{ListenIP: "127.0.0.1", Protocol: "anytls", NodeID: 9, ServerPort: port, TLS: 1}, users, kernel.TLSCert{CertPEM: certificate, KeyPEM: key})
 	if err != nil {
 		t.Fatalf("start AnyTLS kernel: %v", err)
 	}

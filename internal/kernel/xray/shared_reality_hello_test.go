@@ -295,14 +295,14 @@ func TestSharedRealityHelloAuthenticatedChrome120(t *testing.T) {
 	id := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
 	otherID := [8]byte{8, 7, 6, 5, 4, 3, 2, 1}
 	unknownID := [8]byte{9, 9, 9, 9, 9, 9, 9, 9}
-	target := &sharedRealityLease{config: &goreality.Config{
+	target := newSharedRealityLease(&goreality.Config{
 		PrivateKey: serverKey, ServerNames: map[string]bool{"cover.test": true},
 		ShortIds: map[[8]byte]bool{id: true},
-	}}
-	other := &sharedRealityLease{config: &goreality.Config{
+	})
+	other := newSharedRealityLease(&goreality.Config{
 		PrivateKey: otherKey, ServerNames: map[string]bool{"cover.test": true},
 		ShortIds: map[[8]byte]bool{otherID: true},
-	}}
+	})
 	missingKeyID := [8]byte{42}
 	targets := map[[8]byte]*sharedRealityLease{
 		id: target, otherID: other,

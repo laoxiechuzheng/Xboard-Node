@@ -1,7 +1,10 @@
 package panel
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -71,8 +74,8 @@ type MachineNode struct {
 
 // MachineNodesResponse is the response from GET /api/v2/server/machine/nodes.
 type MachineNodesResponse struct {
-	Nodes      []MachineNode      `json:"nodes"`
-	BaseConfig MachineBaseConfig  `json:"base_config"`
+	Nodes      []MachineNode     `json:"nodes"`
+	BaseConfig MachineBaseConfig `json:"base_config"`
 }
 
 // MachineBaseConfig holds polling intervals for machine mode.
@@ -81,8 +84,39 @@ type MachineBaseConfig struct {
 	PullInterval int `json:"pull_interval"`
 }
 
+// DeviceLimitPolicy is handled separately from the weakly typed legacy config.
+// Invalid distinguishes a malformed policy (keep the last good one) from an
+// absent field (old panel or rollback, disable enforcement).
+type DeviceLimitPolicy struct {
+	Enforce          bool   `json:"enforce"`
+	TriggerMode      string `json:"trigger_mode"`
+	Grace            int    `json:"grace"`
+	MinTrigger       int    `json:"min_trigger"`
+	FixedThreshold   int    `json:"fixed_threshold"`
+	ApplyToUnlimited bool   `json:"apply_to_unlimited"`
+	PolicyHash       string `json:"policy_hash"`
+	Invalid          bool   `json:"-"`
+}
+
+// CanonicalHash matches ServerService's ordered JSON before policy_hash is
+// appended. Only the six control fields participate in this checksum.
+func (p DeviceLimitPolicy) CanonicalHash() string {
+	canonical := struct {
+		Enforce          bool   `json:"enforce"`
+		TriggerMode      string `json:"trigger_mode"`
+		Grace            int    `json:"grace"`
+		MinTrigger       int    `json:"min_trigger"`
+		FixedThreshold   int    `json:"fixed_threshold"`
+		ApplyToUnlimited bool   `json:"apply_to_unlimited"`
+	}{p.Enforce, p.TriggerMode, p.Grace, p.MinTrigger, p.FixedThreshold, p.ApplyToUnlimited}
+	encoded, _ := json.Marshal(canonical)
+	hash := sha256.Sum256(encoded)
+	return hex.EncodeToString(hash[:8])
+}
+
 // NodeConfig is the response from GET /api/v1/server/UniProxy/config
 type NodeConfig struct {
+	DeviceLimitPolicy *DeviceLimitPolicy `json:"device_limit_policy,omitempty"`
 	// NodeID is populated in machine-mode WS events for routing.
 	NodeID          int                    `json:"node_id,omitempty"`
 	Protocol        string                 `json:"protocol"`
@@ -261,4 +295,63 @@ type User struct {
 
 type UsersResponse struct {
 	Users []User `json:"users"`
+}
+
+// A damaged full snapshot cannot be partially accepted: every missing row
+// would be interpreted as a revocation. Only exact duplicates are harmless.
+func normalizeUsers(users []User, remove bool) ([]User, error) {
+	if users == nil {
+		return nil, errors.New("users must be an array")
+	}
+	seen := make(map[int]int, len(users))
+	out := users[:0]
+	for _, u := range users {
+		u.UUID = strings.TrimSpace(u.UUID)
+		if u.ID <= 0 || !remove && u.UUID == "" {
+			return nil, errors.New("invalid user row")
+		}
+		if i, ok := seen[u.ID]; ok {
+			if out[i] != u {
+				return nil, errors.New("conflicting user ID")
+			}
+			continue
+		}
+		seen[u.ID] = len(out)
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+// ValidateMachineNodes checks the complete discovery list before changes
+// to any running node. Client and WS decoders also coalesce exact duplicates.
+func ValidateMachineNodes(nodes []MachineNode) error {
+	if nodes == nil {
+		return errors.New("nodes must be an array")
+	}
+	seen := make(map[int]int, len(nodes))
+	for i, node := range nodes {
+		if node.ID <= 0 {
+			return errors.New("invalid node row")
+		}
+		if j, ok := seen[node.ID]; ok && nodes[j] != node {
+			return errors.New("conflicting node ID")
+		}
+		seen[node.ID] = i
+	}
+	return nil
+}
+
+func normalizeMachineNodes(nodes []MachineNode) ([]MachineNode, error) {
+	if err := ValidateMachineNodes(nodes); err != nil {
+		return nil, err
+	}
+	seen := make(map[int]bool, len(nodes))
+	out := nodes[:0]
+	for _, node := range nodes {
+		if !seen[node.ID] {
+			seen[node.ID] = true
+			out = append(out, node)
+		}
+	}
+	return out, nil
 }

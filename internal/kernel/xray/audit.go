@@ -80,9 +80,28 @@ func (a *auditLogger) forContext(nc *model.NodeSpec, users []model.UserSpec) *au
 	return scoped
 }
 
+type acceptedAudit struct {
+	sink  audit.Sink
+	event audit.Event
+}
+
+func (e *acceptedAudit) record() {
+	if e != nil {
+		e.sink.Record(e.event)
+	}
+}
+
 func (a *auditLogger) LogAccepted(email, sourceIP string, dest net.Destination) {
+	if a != nil {
+		if ctx := a.context.Load(); ctx != nil {
+			a.snapshotUser(ctx.users[email], sourceIP, dest).record()
+		}
+	}
+}
+
+func (a *auditLogger) snapshotUser(au auditUser, sourceIP string, dest net.Destination) *acceptedAudit {
 	if a == nil {
-		return
+		return nil
 	}
 	network := ""
 	if dest.Network == net.Network_TCP {
@@ -95,22 +114,21 @@ func (a *auditLogger) LogAccepted(email, sourceIP string, dest net.Destination) 
 	target := strings.TrimPrefix(dest.String(), network+":")
 
 	if !a.enabled.Load() {
-		return
+		return nil
 	}
 	ctx := a.context.Load()
 	if ctx == nil {
-		return
+		return nil
 	}
-	au := ctx.users[email]
 	output := a.output
 	if output == nil {
 		output = a
 	}
 	if !output.enabled.Load() {
-		return
+		return nil
 	}
 	if output.remote == nil || au.ID <= 0 {
-		return
+		return nil
 	}
-	output.remote.Record(audit.Event{Time: time.Now().UTC(), Event: "accepted", UserID: au.ID, UUID: au.UUID, NodeID: ctx.nodeID, Core: "xray", Protocol: ctx.protocol, Network: network, SourceIP: sourceIP, Target: target})
+	return &acceptedAudit{sink: output.remote, event: audit.Event{Time: time.Now().UTC(), Event: "accepted", UserID: au.ID, UUID: au.UUID, NodeID: ctx.nodeID, Core: "xray", Protocol: ctx.protocol, Network: network, SourceIP: sourceIP, Target: target}}
 }

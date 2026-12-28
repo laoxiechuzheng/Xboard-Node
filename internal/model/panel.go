@@ -1,6 +1,8 @@
 package model
 
 import (
+	"strings"
+
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/panel"
 )
@@ -80,13 +82,25 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 				SourcePorts:    cloneStringSlice(rule.Match.SourcePorts),
 			},
 			Action: RouteAction{
-				Type:   rule.Action.Type,
-				Target: rule.Action.Target,
+				Type:   strings.ToLower(strings.TrimSpace(rule.Action.Type)),
+				Target: strings.TrimSpace(rule.Action.Target),
 			},
 		})
 	}
 
+	// PHP serializes unset REALITY options as null. Keep the renderer's
+	// defaults without changing the wire object or standalone semantics.
+	tlsSettings := cloneAnyMap(nc.TLSSettings)
+	if nc.TLS == 2 {
+		for _, key := range []string{"server_port", "short_id"} {
+			if tlsSettings[key] == nil {
+				delete(tlsSettings, key)
+			}
+		}
+	}
+
 	return &NodeSpec{
+		DeviceLimitPolicy:   (*DeviceLimitPolicy)(nc.DeviceLimitPolicy),
 		NodeID:              nc.NodeID,
 		Protocol:            nc.Protocol,
 		ListenIP:            nc.ListenIP,
@@ -109,7 +123,7 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 		TLS:                 nc.TLS,
 		Flow:                nc.Flow,
 		Decryption:          nc.Decryption,
-		TLSSettings:         cloneAnyMap(nc.TLSSettings),
+		TLSSettings:         tlsSettings,
 		Host:                nc.Host,
 		ServerName:          nc.ServerName,
 		Version:             nc.Version,
@@ -230,6 +244,7 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 	}
 
 	return &panel.NodeConfig{
+		DeviceLimitPolicy:   (*panel.DeviceLimitPolicy)(n.DeviceLimitPolicy),
 		NodeID:              n.NodeID,
 		Protocol:            n.Protocol,
 		ListenIP:            n.ListenIP,

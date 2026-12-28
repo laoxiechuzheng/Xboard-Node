@@ -2,7 +2,9 @@ package singbox
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -615,11 +617,12 @@ func TestBuildRoutes_Default(t *testing.T) {
 	assertMapValue(t, route, "final", "direct")
 
 	rules := route["rules"].([]M)
-	if len(rules) < 2 {
-		t.Fatalf("expected at least 2 default rules, got %d", len(rules))
+	if len(rules) != 4 {
+		t.Fatalf("expected 4 default rules, got %d", len(rules))
 	}
-	assertMapValue(t, rules[0], "outbound", "block")
-	assertMapValue(t, rules[1], "outbound", "block")
+	for _, rule := range rules {
+		assertMapValue(t, rule, "outbound", "block")
+	}
 }
 
 func TestBuildRoutes_WithCustomRules(t *testing.T) {
@@ -631,17 +634,17 @@ func TestBuildRoutes_WithCustomRules(t *testing.T) {
 	route := buildRoutes(testRouteRules(rules), nil, nil)
 	allRules := route["rules"].([]M)
 
-	if len(allRules) != 5 {
-		t.Fatalf("rules count: got %d, want 5", len(allRules))
+	if len(allRules) != 7 {
+		t.Fatalf("rules count: got %d, want 7", len(allRules))
 	}
 
-	assertMapValue(t, allRules[2], "outbound", "block")
-	if _, ok := allRules[2]["domain_suffix"]; !ok {
+	assertMapValue(t, allRules[4], "outbound", "block")
+	if _, ok := allRules[4]["domain_suffix"]; !ok {
 		t.Error("domain rule should use domain_suffix")
 	}
 
-	assertMapValue(t, allRules[3], "outbound", "block")
-	if _, ok := allRules[3]["ip_cidr"]; !ok {
+	assertMapValue(t, allRules[5], "outbound", "block")
+	if _, ok := allRules[5]["ip_cidr"]; !ok {
 		t.Error("IP rule should use ip_cidr")
 	}
 }
@@ -656,31 +659,31 @@ func TestBuildRoutes_MultiMatch(t *testing.T) {
 	route := buildRoutes(testRouteRules(rules), nil, nil)
 	allRules := route["rules"].([]M)
 
-	// 2 default private-IP rules + 1 domain rule + 1 CIDR rule + 1 domain rule = 5
-	if len(allRules) != 5 {
-		t.Fatalf("rules count: got %d, want 5", len(allRules))
+	// 4 default rules + 1 domain rule + 1 CIDR rule + 1 domain rule = 7
+	if len(allRules) != 7 {
+		t.Fatalf("rules count: got %d, want 7", len(allRules))
 	}
 
-	// Rule #2 (index 2): domains from first route (wildcards stripped)
-	domains := allRules[2]["domain_suffix"].([]string)
+	// Rule #4 (index 4): domains from first route (wildcards stripped)
+	domains := allRules[4]["domain_suffix"].([]string)
 	if len(domains) != 2 || domains[0] != "evil.com" || domains[1] != "bad.org" {
 		t.Errorf("domain_suffix: got %v, want [evil.com bad.org]", domains)
 	}
-	assertMapValue(t, allRules[2], "outbound", "block")
+	assertMapValue(t, allRules[4], "outbound", "block")
 
-	// Rule #3 (index 3): CIDRs from first route
-	cidrs := allRules[3]["ip_cidr"].([]string)
+	// Rule #5 (index 5): CIDRs from first route
+	cidrs := allRules[5]["ip_cidr"].([]string)
 	if len(cidrs) != 1 || cidrs[0] != "192.168.1.0/24" {
 		t.Errorf("ip_cidr: got %v, want [192.168.1.0/24]", cidrs)
 	}
-	assertMapValue(t, allRules[3], "outbound", "block")
+	assertMapValue(t, allRules[5], "outbound", "block")
 
-	// Rule #4 (index 4): direct rule (wildcard stripped)
-	directDomains := allRules[4]["domain_suffix"].([]string)
+	// Rule #6 (index 6): direct rule (wildcard stripped)
+	directDomains := allRules[6]["domain_suffix"].([]string)
 	if len(directDomains) != 1 || directDomains[0] != "bypass.com" {
 		t.Errorf("direct domain_suffix: got %v, want [bypass.com]", directDomains)
 	}
-	assertMapValue(t, allRules[4], "outbound", "direct")
+	assertMapValue(t, allRules[6], "outbound", "direct")
 }
 
 func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
@@ -701,8 +704,8 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 	}
 	route := buildRoutes(nil, customRules, nil)
 	allRules := route["rules"].([]M)
-	if len(allRules) != 9 {
-		t.Fatalf("rules count: got %d, want 9", len(allRules))
+	if len(allRules) != 11 {
+		t.Fatalf("rules count: got %d, want 11", len(allRules))
 	}
 	if allRules[0]["domain"].([]string)[0] != "full.example.com" {
 		t.Fatalf("unexpected exact domain rule: %v", allRules[0])
@@ -885,5 +888,101 @@ func TestExtractECHInbound(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSingBoxModuleVersionFallback(t *testing.T) {
+	module := &debug.Module{Path: "github.com/sagernet/sing-box", Version: "v1.0.0"}
+	deps := []*debug.Module{{Path: "github.com/sagernet/sing", Version: "v0.1.0"}, module}
+	if got := singBoxModuleVersion(deps); got != module.Version {
+		t.Fatal(got)
+	}
+	module.Replace = &debug.Module{Path: "example.test/fork", Version: "v1.0.1"}
+	if got := singBoxModuleVersion(deps); got != module.Replace.Version {
+		t.Fatal(got)
+	}
+	module.Replace.Version = ""
+	if got := singBoxModuleVersion(deps); got != module.Version {
+		t.Fatal(got)
+	}
+	t.Logf("linked sing-box core version: %s", new(SingBox).CoreVersion())
+}
+
+func TestSingBoxListenIP(t *testing.T) {
+	for _, ip := range []string{"", "127.0.0.1", "2001:db8::1"} {
+		cfg := buildInbound(&model.NodeSpec{Protocol: "socks", ListenIP: ip}, nil, kernel.TLSCert{})
+		want := ip
+		if want == "" {
+			want = "::"
+		}
+		if cfg["listen"] != want {
+			t.Fatalf("ListenIP=%q rendered %v", ip, cfg["listen"])
+		}
+	}
+}
+
+func TestSingBoxListenIPFromPanelAndStandalone(t *testing.T) {
+	kcfg := config.KernelConfig{Type: "singbox"}
+	for _, tc := range []struct{ ip, want string }{
+		{"0.0.0.0", "::"},
+		{"", "::"},
+		{"127.0.0.1", "127.0.0.1"},
+		{"::1", "::1"},
+		{"192.0.2.1", "192.0.2.1"},
+		{"2001:db8::1", "2001:db8::1"},
+	} {
+		node, err := model.NodeSpecFromPanelValidated(&panel.NodeConfig{
+			NodeID: 7, Protocol: "vless", ListenIP: tc.ip, ServerPort: 443,
+		}, kcfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := buildConfig(kcfg, node, testUsers, kernel.TLSCert{})["inbounds"].([]M)[0]
+		if got := in["listen"]; got != tc.want || node.ListenIP != tc.ip {
+			t.Errorf("panel address %q: rendered %v, want %q, node now %q", tc.ip, got, tc.want, node.ListenIP)
+		}
+	}
+
+	node := model.NodeSpecFromStandalone(&config.Config{
+		Kernel: kcfg,
+		Standalone: &config.StandaloneConfig{Node: config.StandaloneNodeConfig{
+			Protocol: "vless", ListenIP: "0.0.0.0", ServerPort: 443,
+		}},
+	})
+	in := buildConfig(kcfg, node, testUsers, kernel.TLSCert{})["inbounds"].([]M)[0]
+	if node.NodeID != 0 || in["listen"] != "0.0.0.0" {
+		t.Fatalf("standalone node %d rendered %v", node.NodeID, in["listen"])
+	}
+}
+
+func TestSingBoxImplicitCacheIsolation(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.KernelConfig{ConfigDir: dir, InstanceID: "standalone-abc"}
+	nc := &model.NodeSpec{Protocol: "socks", ListenIP: "127.0.0.1", NodeID: 101}
+	if v := buildConfig(cfg, nc, nil, kernel.TLSCert{})["experimental"]; v != nil {
+		t.Fatalf("unexpected cache: %v", v)
+	}
+	nc.Routes = []model.RouteRule{{Action: "block", Match: []string{"geoip:cn"}}}
+	for id, name := range map[int]string{101: "cache-node-101.db", 102: "cache-node-102.db", 0: "cache-standalone-abc.db"} {
+		nc.NodeID = id
+		rendered := buildConfig(cfg, nc, nil, kernel.TLSCert{})
+		path := func() any { return rendered["experimental"].(M)["cache_file"].(M)["path"] }
+		want := filepath.Join(dir, name)
+		if path() != want {
+			t.Fatalf("node %d: %v != %s", id, path(), want)
+		}
+		custom := M{"experimental": M{"cache_file": M{"enabled": true}}}
+		mergeCustomSingbox(rendered, custom, cfg, id)
+		if path() != want || custom["experimental"].(M)["cache_file"].(M)["path"] != nil {
+			t.Fatalf("custom implicitly enabled cache: %v, %v", rendered, custom)
+		}
+		mergeCustomSingbox(rendered, M{"experimental": M{"cache_file": M{"enabled": true, "path": "explicit.db"}}}, cfg, id)
+		if path() != "explicit.db" {
+			t.Fatalf("explicit cache path changed: %v", path())
+		}
+		mergeCustomSingbox(rendered, M{"experimental": M{"cache_file": M{"enabled": false}}}, cfg, id)
+		if path() != nil {
+			t.Fatalf("disabled cache acquired a path: %v", path())
+		}
 	}
 }

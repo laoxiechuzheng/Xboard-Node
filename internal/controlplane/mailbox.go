@@ -1,20 +1,37 @@
 package controlplane
 
 import (
+	"errors"
 	"sync"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 )
 
+// MailboxUserMark keeps the original receipt of a folded snapshot or delta.
+// A single drain can contain events from both sides of a REST user request.
+type MailboxUserMark struct {
+	Received uint64
+	IDs      []int
+	All      bool
+}
+
 // MailboxState is the coalesced snapshot drained from a NodeMailbox.
 type MailboxState struct {
-	Config         *model.NodeSpec
-	Users          []model.UserSpec
-	DeviceUsers    map[int][]string
-	HasConfig      bool
-	HasUsers       bool
-	HasDevices     bool
-	NeedsReconcile bool
+	Enable PendingEnable
+	// Zero denotes no pending change for this field. In particular a malformed
+	// policy may accompany a valid core without advancing the policy boundary.
+	ConfigReceived, PolicyReceived, UsersReceived uint64
+	Policy                                        *model.DeviceLimitPolicy
+	UserMarks                                     []MailboxUserMark
+	Reset                                         *PolicyReset
+	Kicks                                         []string
+	Config                                        *model.NodeSpec
+	Users                                         []model.UserSpec
+	DeviceUsers                                   map[int][]string
+	HasConfig                                     bool
+	HasUsers                                      bool
+	HasDevices                                    bool
+	NeedsReconcile                                bool
 	// TouchedUserIDs lists the users named by the deltas folded into Users
 	// since the last drain; TouchedAllUsers means a full snapshot was among
 	// them. The service uses them to tell which pulled users may be older
@@ -27,27 +44,36 @@ type MailboxState struct {
 // yet ready to process them. Events are coalesced (latest-wins) and drained
 // as a single snapshot once the service marks the mailbox as ready.
 type NodeMailbox struct {
-	mu               sync.Mutex
-	ready            bool
-	config           *model.NodeSpec
-	users            []model.UserSpec
-	deviceUsers      map[int][]string
-	dirtyConfig      bool
-	dirtyUsers       bool
-	dirtyDevices     bool
-	needsReconcile   bool
-	hasFullUserState bool
+	// Config and user REST requests start at different times. Keep a
+	// separate revision for a reset, which can arrive without a usable core.
+	received                      pushReceipts
+	fullConfigGen, policyGen      uint64
+	dirtyPolicy                   bool
+	enable                        PendingEnable
+	policy                        *model.DeviceLimitPolicy
+	loadingUsers, initialOverflow bool
+	reset                         *PolicyReset
+	mu                            sync.Mutex
+	ready                         bool
+	config                        *model.NodeSpec
+	users                         []model.UserSpec
+	deviceUsers                   map[int][]string
+	dirtyConfig                   bool
+	dirtyUsers                    bool
+	dirtyDevices                  bool
+	needsReconcile                bool
+	hasFullUserState              bool
 	// pendingFullUsers is set while users holds an undrained WS full snapshot.
 	pendingFullUsers bool
-	// userGen counts received user events (full snapshots and deltas);
-	// fullUsersGen is the generation of the undrained full snapshot. A pull
-	// records userGen when it starts, so ReplaceBaseline can tell events the
-	// pulled list already reflects from events received during the pull.
+	// userGen is the highest committed receipt, including a successful REST
+	// baseline. A translator that finishes later cannot resurrect older grants.
 	userGen      uint64
 	fullUsersGen uint64
 	// pendingDeltas are the user deltas folded into users since the last
 	// drain or full snapshot, kept so ReplaceBaseline can replay them.
 	pendingDeltas []pendingDelta
+	pendingKicks  []string
+	kickSet       map[string]struct{}
 	// touchedUserIDs and touchedAllUsers collect what the undrained user
 	// events named, for MailboxState.
 	touchedUserIDs  map[int]struct{}
@@ -83,16 +109,123 @@ func (m *NodeMailbox) SeedBaseline(users []model.UserSpec, config *model.NodeSpe
 		m.hasFullUserState = true
 	}
 	if config != nil && m.config == nil {
-		m.config = cloneNodeSpec(config)
+		m.config = config.Clone()
 	}
+}
+
+// Reserve assigns the receive order before a translator can block.
+func (m *NodeMailbox) Reserve(kind EventType) uint64 {
+	return m.received.reserve(kind)
+}
+
+func (m *NodeMailbox) initialConfigGeneration() uint64 {
+	return m.received.config.Load()
+}
+
+// CommitConfig retires only fields accepted from REST. A zero boundary
+// leaves the corresponding field untouched (304, rejection, or no pushes).
+func (m *NodeMailbox) CommitConfig(core, policy uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.commitConfigLocked(core, policy)
+}
+
+func (m *NodeMailbox) commitConfigLocked(core, policy uint64) {
+	if core != 0 && core >= m.fullConfigGen {
+		m.fullConfigGen = core
+		m.dirtyConfig = false
+	}
+	// A REST policy may supersede a fallback without superseding the
+	// still-pending enable received after its request began.
+	if policy != 0 && policy >= m.enable.DisableReceived {
+		m.enable.Disable, m.enable.DisableReceived = nil, 0
+	}
+	if policy != 0 && policy >= m.policyGen {
+		m.enable = PendingEnable{}
+		m.policyGen = policy
+		m.dirtyPolicy = false
+		m.policy = nil
+		m.reset = nil
+	}
+}
+
+func (m *NodeMailbox) beginInitialUsers() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.loadingUsers = true
+	m.initialOverflow = false
+	// These precede the request. The folded list is retained until the REST
+	// result succeeds, but its replay log cannot consume this request's budget.
+	m.pendingDeltas = nil
+	return m.received.users.Load()
+}
+
+// seedInitial merges only events accepted after the corresponding request
+// started. Fold them before the first Start, not afterwards: even a transient
+// grant of an already revoked credential is unsafe. Leave independent kicks,
+// devices and reconciliation requests for the service's first drain.
+func (m *NodeMailbox) seedInitial(b *Bootstrap, cfgSeq, userSeq uint64) (bool, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.loadingUsers = false
+	if m.initialOverflow {
+		return false, false, errors.New("machine initial user replay overflow; fresh snapshot required")
+	}
+	policy := b.Config.DeviceLimitPolicy
+	restEnable := policy != nil && policy.Enforce && !policy.Invalid
+	policySeq := cfgSeq
+	if policy != nil && (policy.Invalid || restEnable) {
+		// A malformed policy has no receipt. An enable is conditional
+		// until Service checks its original core, even if WS replaces it.
+		policySeq = 0
+	}
+	m.commitConfigLocked(cfgSeq, policySeq)
+	usePush := m.dirtyPolicy && (!restEnable || m.policyGen > cfgSeq)
+	newerConfig := m.dirtyConfig || usePush
+	if usePush {
+		b.Enable = m.enable
+		if b.Enable.Source != nil {
+			if restEnable && b.Enable.DisableReceived <= cfgSeq {
+				b.priorRESTEnable = b.Config.Clone()
+			} else if b.Enable.Disable == nil && (policy == nil || !policy.Invalid && !policy.Enforce) {
+				b.Enable.Disable = &PolicyReset{Policy: policy}
+			}
+		}
+		policy = m.policy
+	} else if restEnable {
+		b.Enable = m.enable
+		b.Enable.Source = b.Config.Clone()
+		b.restEnableReceived = cfgSeq
+	}
+	if m.dirtyConfig {
+		b.Config = m.config.Clone()
+	}
+	b.Config.DeviceLimitPolicy = policy
+	m.config = b.Config.Clone()
+	m.enable = PendingEnable{}
+	m.dirtyConfig = false
+	m.dirtyPolicy = false
+	m.policy = nil
+	m.reset = nil
+
+	newerUsers := m.replaceBaselineLocked(b.Users, userSeq)
+	b.Users = cloneUserState(m.users)
+	m.clearUserEventsLocked()
+	return newerConfig, newerUsers, nil
+}
+
+func (m *NodeMailbox) clearUserEventsLocked() {
+	m.dirtyUsers = false
+	m.pendingFullUsers = false
+	m.pendingDeltas = nil
+	m.touchedUserIDs = nil
+	m.touchedAllUsers = false
 }
 
 // UserGeneration returns the number of user events received so far. A pull
 // records it before reading the panel and passes it to ReplaceBaseline.
 func (m *NodeMailbox) UserGeneration() uint64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.userGen
+	return m.received.users.Load()
 }
 
 // ReplaceBaseline installs the user list the service just applied from a REST
@@ -114,6 +247,11 @@ func (m *NodeMailbox) ReplaceBaseline(users []model.UserSpec, since uint64) bool
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.replaceBaselineLocked(users, since)
+}
+
+func (m *NodeMailbox) replaceBaselineLocked(users []model.UserSpec, since uint64) bool {
+	m.userGen = max(m.userGen, since)
 	if m.pendingFullUsers && m.fullUsersGen > since {
 		return true
 	}
@@ -149,18 +287,60 @@ func (m *NodeMailbox) ReplaceBaseline(users []model.UserSpec, since uint64) bool
 
 func (m *NodeMailbox) Apply(event Event) {
 	m.mu.Lock()
+	// The old reader can finish translating after its successor has already
+	// published a newer snapshot. Check the fence under the same commit lock.
+	if event.Type != EventSyncUserKick && event.IsCurrent != nil && !event.IsCurrent() {
+		m.mu.Unlock()
+		return
+	}
+	if event.Received == 0 {
+		event.Received = m.Reserve(event.Type)
+	}
 	changed := false
 
 	switch event.Type {
-	case EventSyncConfig:
-		if event.Config != nil {
-			m.config = cloneNodeSpec(event.Config)
-			m.dirtyConfig = true
+	case EventSyncUserKick:
+		if _, exists := m.kickSet[event.KickUUID]; event.KickUUID != "" && !exists {
+			if m.kickSet == nil {
+				m.kickSet = make(map[string]struct{})
+			}
+			m.kickSet[event.KickUUID] = struct{}{}
+			m.pendingKicks = append(m.pendingKicks, event.KickUUID)
 			changed = true
 		}
+	case EventSyncConfig:
+		if event.Reset != nil {
+			if event.Received > m.policyGen {
+				m.storePolicyLocked(event.Received, event.Reset.Policy, nil)
+				m.reset = &PolicyReset{Policy: m.policy}
+				m.needsReconcile = true
+				changed = true
+			}
+		} else if event.Config != nil {
+			// A completed REST core can already own exactly this receipt.
+			// Retain the WS source itself if only its policy is still pending.
+			var source *model.NodeSpec
+			if event.Received > m.fullConfigGen {
+				m.fullConfigGen = event.Received
+				m.config = event.Config.Clone()
+				source = m.config
+				m.dirtyConfig = true
+				changed = true
+			}
+			// Keep the last valid policy independent of a newer malformed field.
+			if p := event.Config.DeviceLimitPolicy; event.Received > m.policyGen && (p == nil || !p.Invalid) {
+				if source == nil && p != nil && p.Enforce {
+					source = event.Config.Clone()
+				}
+				m.storePolicyLocked(event.Received, p, source)
+				m.reset = nil
+				changed = true
+			}
+		}
 	case EventSyncUsers:
-		if event.Users != nil {
-			m.userGen++
+		if event.Users != nil && event.Received > m.userGen {
+			m.userGen = event.Received
+			m.initialOverflow = false
 			m.users = cloneUsers(event.Users)
 			m.dirtyUsers = true
 			m.hasFullUserState = true
@@ -177,20 +357,21 @@ func (m *NodeMailbox) Apply(event Event) {
 			changed = true
 		}
 	case EventSyncUserDelta:
-		if len(event.DeltaUsers) > 0 {
-			m.userGen++
-			if !m.hasFullUserState {
+		if len(event.DeltaUsers) > 0 && event.Received > m.userGen {
+			m.userGen = event.Received
+			if !m.hasFullUserState && m.loadingUsers && (event.DeltaAction == "add" || event.DeltaAction == "remove") {
+				// There is no earlier WS full list. Replay the delta on the REST
+				// result rather than dropping a revocation from the request window.
+				m.appendDeltaLocked(event)
+				changed = true
+			} else if !m.hasFullUserState {
 				m.needsReconcile = true
 				changed = true
 			} else if !applyUserDelta(&m.users, event.DeltaAction, event.DeltaUsers) {
 				m.needsReconcile = true
 				changed = true
 			} else {
-				m.pendingDeltas = append(m.pendingDeltas, pendingDelta{
-					gen:    m.userGen,
-					action: event.DeltaAction,
-					users:  cloneUsers(event.DeltaUsers),
-				})
+				m.appendDeltaLocked(event)
 				if m.touchedUserIDs == nil {
 					m.touchedUserIDs = make(map[int]struct{}, len(event.DeltaUsers))
 				}
@@ -209,6 +390,50 @@ func (m *NodeMailbox) Apply(event Event) {
 	}
 }
 
+func (m *NodeMailbox) storePolicyLocked(seq uint64, policy *model.DeviceLimitPolicy, source *model.NodeSpec) {
+	if policy != nil {
+		copied := *policy
+		policy = &copied
+	}
+	if policy != nil && policy.Enforce {
+		// The stored config is a private clone. Later frames replace the
+		// pointer rather than editing this source in place.
+		m.enable.Source = source
+	} else {
+		m.enable = PendingEnable{Disable: &PolicyReset{Policy: policy}, DisableReceived: seq}
+	}
+	m.policyGen, m.policy, m.dirtyPolicy = seq, policy, true
+}
+
+func (m *NodeMailbox) appendDeltaLocked(event Event) {
+	m.pendingDeltas = append(m.pendingDeltas, pendingDelta{
+		gen: m.userGen, action: event.DeltaAction, users: cloneUsers(event.DeltaUsers),
+	})
+	if len(m.pendingDeltas) <= 4096 {
+		return
+	}
+	// A running mailbox already folded every revocation into its snapshot.
+	// During Initial that snapshot might predate REST: fail closed if we
+	// cannot replay it, unless a subsequent full push replaces the lost log.
+	m.pendingDeltas = nil
+	if m.loadingUsers {
+		m.initialOverflow = true
+	}
+	m.pendingFullUsers = m.hasFullUserState
+	m.fullUsersGen = m.userGen
+	m.touchedAllUsers = true
+	m.touchedUserIDs = nil
+	m.needsReconcile = true
+}
+
+// RequestReconcile also works before the service registers its status channel.
+func (m *NodeMailbox) RequestReconcile() {
+	m.mu.Lock()
+	m.needsReconcile = true
+	m.mu.Unlock()
+	m.notify()
+}
+
 func (m *NodeMailbox) notify() {
 	select {
 	case m.notifyCh <- struct{}{}:
@@ -224,9 +449,22 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 	if !m.ready {
 		return MailboxState{}
 	}
-	state := MailboxState{NeedsReconcile: m.needsReconcile}
+	state := MailboxState{NeedsReconcile: m.needsReconcile, Kicks: m.pendingKicks, Reset: m.reset}
+	m.reset = nil
+	m.pendingKicks = nil
+	m.kickSet = nil
+	if m.dirtyPolicy {
+		state.PolicyReceived, state.Policy = m.policyGen, m.policy
+		state.Enable, m.enable = m.enable, PendingEnable{}
+		m.dirtyPolicy = false
+		m.policy = nil
+	}
 	if m.dirtyConfig && m.config != nil {
-		state.Config = cloneNodeSpec(m.config)
+		state.ConfigReceived = m.fullConfigGen
+		state.Config = m.config.Clone()
+		// A previously committed REST policy is never replaced by this core's
+		// stale policy. PolicyReceived == 0 tells the consumer to keep its own.
+		state.Config.DeviceLimitPolicy = state.Policy
 		state.HasConfig = true
 		m.dirtyConfig = false
 	}
@@ -235,15 +473,22 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 		// and must stay non-nil, because the service ignores a nil list.
 		state.Users = cloneUserState(m.users)
 		state.HasUsers = true
+		state.UsersReceived = m.userGen
+		if m.pendingFullUsers {
+			state.UserMarks = append(state.UserMarks, MailboxUserMark{Received: m.fullUsersGen, All: true})
+		}
+		for _, delta := range m.pendingDeltas {
+			ids := make([]int, len(delta.users))
+			for i, user := range delta.users {
+				ids[i] = user.ID
+			}
+			state.UserMarks = append(state.UserMarks, MailboxUserMark{Received: delta.gen, IDs: ids})
+		}
 		state.TouchedAllUsers = m.touchedAllUsers
 		for id := range m.touchedUserIDs {
 			state.TouchedUserIDs = append(state.TouchedUserIDs, id)
 		}
-		m.dirtyUsers = false
-		m.pendingFullUsers = false
-		m.pendingDeltas = nil
-		m.touchedUserIDs = nil
-		m.touchedAllUsers = false
+		m.clearUserEventsLocked()
 	}
 	if m.dirtyDevices && m.deviceUsers != nil {
 		state.DeviceUsers = cloneDeviceUsers(m.deviceUsers)
@@ -252,66 +497,6 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 	}
 	m.needsReconcile = false
 	return state
-}
-
-func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
-	if spec == nil {
-		return nil
-	}
-	clone := *spec
-	if spec.NetworkSettings != nil {
-		clone.NetworkSettings = make(map[string]interface{}, len(spec.NetworkSettings))
-		for k, v := range spec.NetworkSettings {
-			clone.NetworkSettings[k] = v
-		}
-	}
-	if spec.TLSSettings != nil {
-		clone.TLSSettings = make(map[string]interface{}, len(spec.TLSSettings))
-		for k, v := range spec.TLSSettings {
-			clone.TLSSettings[k] = v
-		}
-	}
-	if spec.Routes != nil {
-		clone.Routes = append([]model.RouteRule(nil), spec.Routes...)
-	}
-	if spec.CustomOutbounds != nil {
-		clone.CustomOutbounds = append([]model.OutboundConfig(nil), spec.CustomOutbounds...)
-	}
-	if spec.CustomRoutes != nil {
-		clone.CustomRoutes = make([]map[string]any, len(spec.CustomRoutes))
-		for i, route := range spec.CustomRoutes {
-			if route == nil {
-				continue
-			}
-			copied := make(map[string]any, len(route))
-			for k, v := range route {
-				copied[k] = v
-			}
-			clone.CustomRoutes[i] = copied
-		}
-	}
-	if spec.CustomRouteRules != nil {
-		clone.CustomRouteRules = append([]model.CustomRouteRule(nil), spec.CustomRouteRules...)
-	}
-	if spec.CertConfig != nil {
-		certCopy := *spec.CertConfig
-		if spec.CertConfig.DNSEnv != nil {
-			certCopy.DNSEnv = make(map[string]string, len(spec.CertConfig.DNSEnv))
-			for k, v := range spec.CertConfig.DNSEnv {
-				certCopy.DNSEnv[k] = v
-			}
-		}
-		clone.CertConfig = &certCopy
-	}
-	if spec.Multiplex != nil {
-		muxCopy := *spec.Multiplex
-		if spec.Multiplex.Brutal != nil {
-			brutalCopy := *spec.Multiplex.Brutal
-			muxCopy.Brutal = &brutalCopy
-		}
-		clone.Multiplex = &muxCopy
-	}
-	return &clone
 }
 
 func cloneUsers(users []model.UserSpec) []model.UserSpec {

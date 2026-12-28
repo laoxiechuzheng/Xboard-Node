@@ -2,7 +2,6 @@ package xray
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -11,9 +10,13 @@ import (
 )
 
 func newTestDispatcher() *LimitDispatcher {
-	return &LimitDispatcher{
-		limitedIPs: make(map[string]map[string]int),
-	}
+	return &LimitDispatcher{ledger: new(UserIPLedger)}
+}
+
+// Exercise the same reservation as identifyAndCheck without a real inbound.
+func (d *LimitDispatcher) testReserve(email, ip string) func() {
+	uid := d.emailToUID[email]
+	return d.ledger.admit(uid, d.identities[uid], ip, true, d.deviceLimits[email])
 }
 
 type nopReader struct{}
@@ -42,22 +45,22 @@ func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 	email1 := userEmail(1)
 
 	// First IP should be allowed
-	if ld.checkDeviceLimit(email1, "1.1.1.1", true) {
+	if ld.testReserve(email1, "1.1.1.1") == nil {
 		t.Error("first IP should be allowed")
 	}
 
 	// Second IP should be allowed (limit=2)
-	if ld.checkDeviceLimit(email1, "2.2.2.2", true) {
+	if ld.testReserve(email1, "2.2.2.2") == nil {
 		t.Error("second IP should be allowed")
 	}
 
 	// Third unique IP should be rejected
-	if !ld.checkDeviceLimit(email1, "3.3.3.3", true) {
+	if ld.testReserve(email1, "3.3.3.3") != nil {
 		t.Error("third IP should be rejected (limit=2)")
 	}
 
 	// Same IP as first should be allowed (already connected)
-	if ld.checkDeviceLimit(email1, "1.1.1.1", true) {
+	if ld.testReserve(email1, "1.1.1.1") == nil {
 		t.Error("same IP should always be allowed")
 	}
 
@@ -65,7 +68,7 @@ func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 	email2 := userEmail(2)
 	for i := 0; i < 10; i++ {
 		ip := "10.0.0." + string(rune('0'+i))
-		if ld.checkDeviceLimit(email2, ip, true) {
+		if ld.testReserve(email2, ip) == nil {
 			t.Errorf("user with no device limit should always be allowed (ip=%s)", ip)
 		}
 	}
@@ -79,19 +82,19 @@ func TestLimitDispatcher_DelConn(t *testing.T) {
 	ld.UpdateLimits(map[string]int{email: 1}, deviceLimits, nil)
 
 	// Add 2 IPs
-	ld.checkDeviceLimit(email, "1.1.1.1", true)
-	ld.checkDeviceLimit(email, "2.2.2.2", true)
+	release := ld.testReserve(email, "1.1.1.1")
+	ld.testReserve(email, "2.2.2.2")
 
 	// Third should be rejected
-	if !ld.checkDeviceLimit(email, "3.3.3.3", true) {
+	if ld.testReserve(email, "3.3.3.3") != nil {
 		t.Error("third IP should be rejected")
 	}
 
 	// Remove first IP
-	ld.delConn(email, "1.1.1.1")
+	release()
 
 	// Now third IP should be allowed
-	if ld.checkDeviceLimit(email, "3.3.3.3", true) {
+	if ld.testReserve(email, "3.3.3.3") == nil {
 		t.Error("after deleting one IP, new IP should be allowed")
 	}
 }
@@ -103,22 +106,11 @@ func TestLimitDispatcher_GetConnectionState(t *testing.T) {
 	email2 := userEmail(2)
 	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil)
 
-	ic1 := &ipCounter{}
-	r1 := &atomic.Int64{}
-	r1.Store(1)
-	ic1.ips.Store("1.1.1.1", r1)
-	r2 := &atomic.Int64{}
-	r2.Store(1)
-	ic1.ips.Store("2.2.2.2", r2)
-	ld.unlimitedIPs.Store(email1, ic1)
-
-	ic2 := &ipCounter{}
-	r3 := &atomic.Int64{}
-	r3.Store(1)
-	ic2.ips.Store("3.3.3.3", r3)
-	ld.unlimitedIPs.Store(email2, ic2)
-
-	ld.connCount.Store(5)
+	ld.testReserve(email1, "1.1.1.1")
+	ld.testReserve(email1, "1.1.1.1")
+	ld.testReserve(email1, "2.2.2.2")
+	ld.testReserve(email2, "3.3.3.3")
+	ld.testReserve(email2, "3.3.3.3")
 
 	aliveIPs, connCount := ld.GetConnectionState()
 
@@ -134,54 +126,40 @@ func TestLimitDispatcher_GetConnectionState(t *testing.T) {
 }
 
 func TestLimitDispatcher_ResetConns(t *testing.T) {
-	ld := newTestDispatcher()
-
-	ld.mu.Lock()
-	ld.limitedIPs["user@1"] = map[string]int{"1.1.1.1": 1}
-	ld.mu.Unlock()
-	ld.connCount.Store(3)
-
-	ld.ResetConns()
-
-	ld.mu.RLock()
-	ipCount := len(ld.limitedIPs)
-	ld.mu.RUnlock()
-	if ipCount != 0 {
-		t.Error("limitedIPs should be empty after reset")
+	ld, _ := newRemovalTestDispatcher()
+	installUsers(ld, model.UserSpec{ID: 1, UUID: removalUUID1})
+	for range 3 {
+		if _, err := ld.Dispatch(vlessUserContext(t, 1, removalUUID1), removalDest); err != nil {
+			t.Fatal(err)
+		}
 	}
-
+	ld.ResetConns()
+	if ips, count := ld.GetConnectionState(); len(ips) != 0 || count != 0 {
+		t.Fatalf("state after reset: %v, %d", ips, count)
+	}
 	if ld.connCount.Load() != 0 {
 		t.Error("connCount should be 0 after reset")
 	}
 }
 
-func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
+func TestLimitDispatcher_UnlimitedUserAccounting(t *testing.T) {
 	ld := newTestDispatcher()
 
 	email := userEmail(1)
 	// No device limit set for this user
 	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
 
-	// Should use fast path (sync.Map), no lock needed
 	for i := 0; i < 100; i++ {
 		ip := "10.0.0." + string(rune('0'+i%10))
-		if ld.checkDeviceLimit(email, ip, true) {
+		if ld.testReserve(email, ip) == nil {
 			t.Errorf("unlimited user should always be allowed (ip=%s)", ip)
 		}
 	}
 
-	// Verify IPs are tracked in unlimitedIPs
-	v, ok := ld.unlimitedIPs.Load(email)
-	if !ok {
-		t.Error("unlimited user should have entry in unlimitedIPs")
-	}
-	ic := v.(*ipCounter)
-	ips := ic.aliveIPs()
-	if len(ips) == 0 {
-		t.Error("should have tracked some IPs")
+	if alive, count := ld.GetConnectionState(); len(alive[1]) != 10 || count != 100 {
+		t.Fatalf("unlimited accounting: %v, %d", alive, count)
 	}
 }
-
 
 func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	ld := newTestDispatcher()
@@ -206,12 +184,13 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
 	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
-	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+	release := ld.testReserve(email, "1.1.1.1")
+	if release == nil {
 		t.Fatal("first connection should be allowed")
 	}
 
 	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLink(context.Background(), link, linkIdentity{email: email, sourceIP: "1.1.1.1", isTCP: true}, nil)
+	ld.trackLink(context.Background(), link, linkIdentity{email: email, sourceIP: "1.1.1.1", isTCP: true, release: release}, nil)
 
 	if got := ld.connCount.Load(); got != 1 {
 		t.Fatalf("expected connCount=1 after tracking, got %d", got)
@@ -226,7 +205,7 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	if got := ld.connCount.Load(); got != 0 {
 		t.Fatalf("expected connCount=0 after close, got %d", got)
 	}
-	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
+	if ld.testReserve(email, "2.2.2.2") == nil {
 		t.Fatal("device slot should be released after writer close")
 	}
 }

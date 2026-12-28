@@ -1,6 +1,10 @@
 package model
 
-import "github.com/cedar2025/xboard-node/internal/config"
+import (
+	"strings"
+
+	"github.com/cedar2025/xboard-node/internal/config"
+)
 
 func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {
 	sc := cfg.Standalone
@@ -32,7 +36,7 @@ func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {
 				SourceCIDRs:    cloneStringSlice(rule.Match.SourceCIDRs),
 				SourcePorts:    cloneStringSlice(rule.Match.SourcePorts),
 			},
-			Action: RouteAction{Type: rule.Action.Type, Target: rule.Action.Target},
+			Action: RouteAction{Type: strings.ToLower(strings.TrimSpace(rule.Action.Type)), Target: strings.TrimSpace(rule.Action.Target)},
 		})
 	}
 
@@ -65,7 +69,7 @@ func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {
 		CustomRouteRules:    customRouteRules,
 		KernelType:          cfg.Kernel.Type,
 		KernelLogLevel:      cfg.Kernel.LogLevel,
-		Cipher:              sc.Node.Cipher,
+		Cipher:              strings.TrimSpace(sc.Node.Cipher),
 		Plugin:              sc.Node.Plugin,
 		PluginOpt:           sc.Node.PluginOpt,
 		ServerKey:           sc.Node.ServerKey,

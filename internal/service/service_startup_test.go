@@ -122,7 +122,7 @@ func TestApplyUserUpdateStartsStoppedKernelWithNewSnapshot(t *testing.T) {
 	}
 }
 
-func TestHandleWSUserSyncRestoresStateWhenStartFails(t *testing.T) {
+func TestHandleWSUserSyncRetainsTargetWhenStartFails(t *testing.T) {
 	oldUsers := []model.UserSpec{{ID: 1, UUID: "uuid-old", SpeedLimit: 4}}
 	users := []model.UserSpec{{ID: 2, UUID: "uuid-new", SpeedLimit: 8}}
 	for _, tc := range []struct {
@@ -143,21 +143,21 @@ func TestHandleWSUserSyncRestoresStateWhenStartFails(t *testing.T) {
 			if tc.previous != nil {
 				s.updateUserState(tc.previous)
 			}
-			oldHash := s.lastUserHash
 
 			s.handleWSEvent(context.Background(), tc.event)
 
 			if k.startCalls != 1 || k.running {
 				t.Fatalf("Start calls = %d, running = %v, want 1, false", k.startCalls, k.running)
 			}
-			if !slices.Equal(s.lastUsers, tc.previous) || s.lastUserHash != oldHash {
-				t.Fatal("failed startup must restore the previous user snapshot and hash")
+			want := users
+			if tc.event.Type == controlplane.EventSyncUserDelta {
+				want = append(slices.Clone(tc.previous), users...)
 			}
-			if s.speedTracker.GetLimiter("uuid-new") != nil {
-				t.Fatal("failed startup must remove the staged user's limiter")
+			if computeUserHash(s.lastUsers) != computeUserHash(want) || s.lastUserHash != computeUserHash(want) || !s.usersRetryPending {
+				t.Fatal("failed startup must preserve only the latest authorization target")
 			}
-			if tc.previous != nil && s.speedTracker.GetLimiter("uuid-old") == nil {
-				t.Fatal("failed startup must restore the old user's limiter")
+			if s.speedTracker.GetLimiter("uuid-new") != nil || s.speedTracker.GetLimiter("uuid-old") != nil {
+				t.Fatal("failed startup published unapplied limiters")
 			}
 			if s.appliedState.Config != nil || s.appliedState.Users != nil {
 				t.Fatal("failed startup must not publish applied state")

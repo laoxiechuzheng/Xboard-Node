@@ -309,17 +309,17 @@ func TestBatchedConfigRetryKeepsNewUsersOffOldListener(t *testing.T) {
 	for _, source := range []string{"mailbox", "REST"} {
 		t.Run(source, func(t *testing.T) {
 			capture := newRetryProbe(t)
-			busy := retryListen(t, "[::]:0")
+			busy := retryListen(t, "127.0.0.1:0")
 			q := busy.Addr().(*net.TCPAddr).Port
-			pick := retryListen(t, "[::]:0")
+			pick := retryListen(t, "127.0.0.1:0")
 			p := pick.Addr().(*net.TCPAddr).Port
 			pick.Close()
 			a := model.UserSpec{ID: 1, UUID: "00000000-0000-4000-8000-000000000001"}
 			b := model.UserSpec{ID: 2, UUID: "00000000-0000-4000-8000-000000000002"}
 			c := model.UserSpec{ID: 3, UUID: "00000000-0000-4000-8000-000000000003"}
 			d := model.UserSpec{ID: 4, UUID: "00000000-0000-4000-8000-000000000004"}
-			before := &model.NodeSpec{Protocol: "http", NodeID: 9, ServerPort: p}
-			next := &model.NodeSpec{Protocol: "http", NodeID: 9, ServerPort: q}
+			before := &model.NodeSpec{Protocol: "http", ListenIP: "127.0.0.1", NodeID: 9, ServerPort: p}
+			next := &model.NodeSpec{Protocol: "http", ListenIP: "127.0.0.1", NodeID: 9, ServerPort: q}
 			cfg := &config.Config{Kernel: config.KernelConfig{
 				Type: "singbox", LogLevel: "none", AuditSink: capture,
 				CustomRoute: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}},
@@ -348,7 +348,7 @@ func TestBatchedConfigRetryKeepsNewUsersOffOldListener(t *testing.T) {
 			} else {
 				mux := http.NewServeMux()
 				mux.HandleFunc("/api/v1/server/UniProxy/config", func(w http.ResponseWriter, r *http.Request) {
-					fmt.Fprintf(w, "{\"node_id\":9,\"protocol\":\"http\",\"server_port\":%d}", q)
+					fmt.Fprintf(w, "{\"node_id\":9,\"listen_ip\":\"127.0.0.1\",\"protocol\":\"http\",\"server_port\":%d}", q)
 				})
 				mux.HandleFunc("/api/v1/server/UniProxy/user", func(w http.ResponseWriter, r *http.Request) {
 					fmt.Fprintf(w, "{\"users\":[{\"id\":1,\"uuid\":%q},{\"id\":2,\"uuid\":%q}]}", a.UUID, b.UUID)
@@ -456,14 +456,14 @@ func TestStoppedConfigRetryMailboxRevocation(t *testing.T) {
 			}})
 			s.wireKernelCallbacks()
 			t.Cleanup(s.kernel.Stop)
-			busy := retryListen(t, "[::]:0")
+			busy := retryListen(t, "127.0.0.1:0")
 			q := busy.Addr().(*net.TCPAddr).Port
-			next := &model.NodeSpec{Protocol: "http", NodeID: 9, ServerPort: q}
+			next := &model.NodeSpec{Protocol: "http", ListenIP: "127.0.0.1", NodeID: 9, ServerPort: q}
 			a := model.UserSpec{ID: 1, UUID: "00000000-0000-4000-8000-000000000001", SpeedLimit: 8}
 			b := model.UserSpec{ID: 2, UUID: "00000000-0000-4000-8000-000000000002", SpeedLimit: 4}
 			m := controlplane.NewNodeMailbox()
 			s.machineMailbox = m
-			s.lastConfig = &model.NodeSpec{Protocol: "http", NodeID: 9, ServerPort: 8080}
+			s.lastConfig = &model.NodeSpec{Protocol: "http", ListenIP: "127.0.0.1", NodeID: 9, ServerPort: 8080}
 			s.lastConfigHash = computeConfigHash(s.lastConfig)
 			s.updateUserState([]model.UserSpec{})
 			s.markMailboxReadyAndDrain(ctx)
@@ -472,7 +472,7 @@ func TestStoppedConfigRetryMailboxRevocation(t *testing.T) {
 			m.Apply(controlplane.Event{Type: controlplane.EventSyncUsers, Users: []model.UserSpec{a, b}})
 			s.drainMachineMailbox(ctx)
 			if !s.configRetryPending || s.kernel.IsRunning() || s.lastConfig.ServerPort != q || s.lastConfigHash != "" || len(s.deferredUsers) != 0 ||
-				len(s.lastUsers) != 2 || s.speedTracker.GetLimiter(b.UUID) == nil {
+				len(s.lastUsers) != 2 || s.speedTracker.HasLimits() || len(s.appliedState.Users) != 0 {
 				t.Fatal("expected the initial batch to be pending without an old listener")
 			}
 			want := []model.UserSpec{a}
@@ -483,13 +483,13 @@ func TestStoppedConfigRetryMailboxRevocation(t *testing.T) {
 			}
 			s.drainMachineMailbox(ctx)
 			if !s.configRetryPending || s.kernel.IsRunning() || !slices.Equal(s.lastUsers, want) || s.lastUserHash != computeUserHash(want) ||
-				s.speedTracker.GetLimiter(a.UUID) == nil || s.speedTracker.GetLimiter(b.UUID) != nil {
+				s.speedTracker.GetLimiter(a.UUID) != nil || s.speedTracker.GetLimiter(b.UUID) != nil {
 				t.Errorf("failed retry lost the revocation: desired=%v hash=%s", s.lastUsers, s.lastUserHash)
 			}
 			busy.Close()
 			m.Apply(configEvent)
 			s.drainMachineMailbox(ctx)
-			if s.configRetryPending || !s.kernel.IsRunning() || s.lastConfigHash != computeConfigHash(next) || !slices.Equal(s.appliedState.Users, want) {
+			if s.configRetryPending || !s.kernel.IsRunning() || s.lastConfigHash != computeConfigHash(next) || !slices.Equal(s.appliedState.Users, want) || s.speedTracker.GetLimiter(a.UUID) == nil || s.speedTracker.GetLimiter(b.UUID) != nil {
 				t.Errorf("config-only retry applied stale users: %v", s.appliedState.Users)
 			}
 			capture.check(t, s, q, a, true)
@@ -531,13 +531,13 @@ func TestConfigRetryFailedRevocationWithoutDeferredUsers(t *testing.T) {
 			reset := model.UserSpec{ID: a.ID, UUID: "33333333-3333-3333-3333-333333333333", SpeedLimit: 16}
 			want := []model.UserSpec{reset}
 			s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUserDelta, DeltaAction: "add", DeltaUsers: want})
-			if !slices.Equal(s.lastUsers, want) || s.lastUserHash != computeUserHash(want) || s.speedTracker.GetLimiter(reset.UUID) == nil ||
+			if !slices.Equal(s.lastUsers, want) || s.lastUserHash != computeUserHash(want) || s.speedTracker.GetLimiter(reset.UUID) != nil ||
 				s.speedTracker.GetLimiter(a.UUID) != nil || s.speedTracker.GetLimiter(b.UUID) != nil {
 				t.Errorf("failed restart rolled back the reset: %v", s.lastUsers)
 			}
 			k.startErr, k.updateErr = nil, nil
 			s.handleWSEvent(ctx, event)
-			if s.configRetryPending || !k.running || s.appliedState.Config != next || !slices.Equal(s.appliedState.Users, want) {
+			if s.configRetryPending || !k.running || s.appliedState.Config != next || !slices.Equal(s.appliedState.Users, want) || s.speedTracker.GetLimiter(reset.UUID) == nil {
 				t.Fatalf("recovered with stale credentials: %v", s.appliedState.Users)
 			}
 		})
@@ -556,11 +556,11 @@ func TestConfigRetryClearedOnEmptyTarget(t *testing.T) {
 	if s.configRetryPending || k.running || s.lastConfigHash != computeConfigHash(next) || len(s.appliedState.Users) > 0 {
 		t.Fatal("zero users should reconcile the stopped target")
 	}
-	// Once stopped, ordinary first-user failures must roll back every time.
+	// A failed start keeps the grant as a retry target only, never as applied.
 	event := controlplane.Event{Type: controlplane.EventSyncUsers, Users: []model.UserSpec{{ID: 1, UUID: "user", SpeedLimit: 8}}}
 	for range 2 {
 		s.handleWSEvent(ctx, event)
-		if s.configRetryPending || len(s.lastUsers) > 0 || s.lastUserHash != computeUserHash(nil) || s.speedTracker.GetLimiter("user") != nil {
+		if s.configRetryPending || !s.usersRetryPending || !slices.Equal(s.lastUsers, event.Users) || s.lastUserHash != computeUserHash(event.Users) || len(s.appliedState.Users) > 0 || s.speedTracker.GetLimiter("user") != nil {
 			t.Fatal("ordinary failed startup retained uncommitted users")
 		}
 	}

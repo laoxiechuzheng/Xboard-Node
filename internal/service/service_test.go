@@ -153,7 +153,7 @@ func TestApplyUserUpdatePreparesLimiterBeforeKernelUpdate(t *testing.T) {
 	}
 }
 
-func TestApplyUserUpdateRestoresStateWhenKernelAndRestartFail(t *testing.T) {
+func TestApplyUserUpdateDoesNotRestoreRevokedUsersWhenRestartFails(t *testing.T) {
 	k := &fakeKernel{
 		running:   true,
 		updateErr: errors.New("update failed"),
@@ -163,7 +163,6 @@ func TestApplyUserUpdateRestoresStateWhenKernelAndRestartFail(t *testing.T) {
 	s.lastConfig = &model.NodeSpec{Protocol: "vless"}
 	oldUsers := []model.UserSpec{{ID: 1, UUID: "uuid-old", SpeedLimit: 4}}
 	s.updateUserState(oldUsers)
-	oldHash := s.lastUserHash
 
 	newUsers := []model.UserSpec{{ID: 2, UUID: "uuid-new", SpeedLimit: 8}}
 	s.applyUserUpdate(context.Background(), newUsers, computeUserHash(newUsers))
@@ -171,17 +170,11 @@ func TestApplyUserUpdateRestoresStateWhenKernelAndRestartFail(t *testing.T) {
 	if got := k.startCalls; got != 1 {
 		t.Fatalf("Start call count = %d, want 1", got)
 	}
-	if len(s.lastUsers) != 1 || s.lastUsers[0].UUID != "uuid-old" {
-		t.Fatalf("lastUsers = %#v, want restored old users", s.lastUsers)
+	if len(s.lastUsers) != 1 || s.lastUsers[0] != newUsers[0] || s.lastUserHash != computeUserHash(newUsers) || !s.usersRetryPending {
+		t.Fatalf("lost desired users after failure: %#v", s.lastUsers)
 	}
-	if s.lastUserHash != oldHash {
-		t.Fatalf("lastUserHash = %q, want %q", s.lastUserHash, oldHash)
-	}
-	if s.speedTracker.GetLimiter("uuid-old") == nil {
-		t.Fatal("expected old limiter to be restored after rollback")
-	}
-	if s.speedTracker.GetLimiter("uuid-new") != nil {
-		t.Fatal("expected new limiter to be removed after rollback")
+	if k.running || len(s.appliedState.Users) != 0 || s.speedTracker.GetLimiter("uuid-old") != nil || s.speedTracker.GetLimiter("uuid-new") != nil {
+		t.Fatal("unconfirmed revocation left old credentials or limiters active")
 	}
 }
 

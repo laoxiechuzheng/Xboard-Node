@@ -65,15 +65,14 @@ func TestSharedRealityStoppedLedgerRemainsCollectable(t *testing.T) {
 func TestSharedRealityReportsConnectionsFromRetiredGenerations(t *testing.T) {
 	current := newTestDispatcher()
 	current.UpdateLimits(map[string]int{userEmail(7): 7}, nil, nil)
-	current.checkDeviceLimit(userEmail(7), "127.0.0.2", true)
-	current.connCount.Store(1)
-	old := newTestDispatcher()
-	old.UpdateLimits(map[string]int{userEmail(7): 7, userEmail(99): 99}, nil, nil)
-	old.checkDeviceLimit(userEmail(7), "127.0.0.2", true)
-	old.checkDeviceLimit(userEmail(7), "127.0.0.3", true)
-	old.checkDeviceLimit(userEmail(99), "127.0.0.4", true)
-	old.connCount.Store(3)
 	x, _ := newStatsBackedXray(t, []model.UserSpec{{ID: 7}}, current)
+	current.testReserve(userEmail(7), "127.0.0.2")
+	old := newTestDispatcher()
+	old.ledger = &x.ledger
+	old.UpdateLimits(map[string]int{userEmail(7): 7, userEmail(99): 99}, nil, nil)
+	old.testReserve(userEmail(7), "127.0.0.2")
+	release := old.testReserve(userEmail(7), "127.0.0.3")
+	old.testReserve(userEmail(99), "127.0.0.4")
 	enableSharedRealityTest(t, x)
 	x.sharedLedger.Store(true)
 	x.sharedRetired = []*sharedRealityGeneration{{dispatcher: old}}
@@ -85,8 +84,7 @@ func TestSharedRealityReportsConnectionsFromRetiredGenerations(t *testing.T) {
 	if connections != 4 || len(alive[7]) != 2 || !alive[7]["127.0.0.2"] || !alive[7]["127.0.0.3"] || !alive[99]["127.0.0.4"] {
 		t.Fatalf("connections across reload = (%v, %d), want deduplicated real IPs for uid 7 and retired uid 99, 4 active connections", alive, connections)
 	}
-	old.delConn(userEmail(7), "127.0.0.3")
-	old.connCount.Add(-1)
+	release()
 	_, nextAlive, nextConnections, err := x.GetUserTraffic(context.Background())
 	if err != nil {
 		t.Fatal(err)

@@ -2,7 +2,9 @@ package config
 
 import (
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,15 +24,16 @@ import (
 )
 
 type Config struct {
-	InstanceID string        `yaml:"-"`
-	Panel      PanelConfig   `yaml:"panel"`
-	Node       NodeConfig    `yaml:"node"`
-	Kernel     KernelConfig  `yaml:"kernel"`
-	Cert       CertConfig    `yaml:"cert"`
-	Log        LogConfig     `yaml:"log"`
-	Runtime    RuntimeConfig `yaml:"runtime"`
-	Audit      AuditConfig   `yaml:"audit"`
-	WS         WSConfig      `yaml:"ws"`
+	AgentVersion string        `yaml:"-"`
+	InstanceID   string        `yaml:"-"`
+	Panel        PanelConfig   `yaml:"panel"`
+	Node         NodeConfig    `yaml:"node"`
+	Kernel       KernelConfig  `yaml:"kernel"`
+	Cert         CertConfig    `yaml:"cert"`
+	Log          LogConfig     `yaml:"log"`
+	Runtime      RuntimeConfig `yaml:"runtime"`
+	Audit        AuditConfig   `yaml:"audit"`
+	WS           WSConfig      `yaml:"ws"`
 	// Standalone enables a local-only node that never contacts the panel.
 	Standalone *StandaloneConfig `yaml:"standalone,omitempty"`
 	// HealthPort enables a lightweight HTTP health-check endpoint on the
@@ -41,10 +45,11 @@ type Config struct {
 	Nodes []NodeEntry `yaml:"nodes,omitempty"`
 	// Compact lists select shared REALITY aliases or original listeners only.
 	// They are instance-local and mutually exclusive with legacy Nodes.
-	Nodes443      NodeIDs         `yaml:"nodes_443,omitempty"`
-	NodesDirect   NodeIDs         `yaml:"nodes_direct,omitempty"`
-	NodeOverrides NodeOverrideMap `yaml:"node_overrides,omitempty"`
-	groupedNodes  []NodeEntry
+	Nodes443       NodeIDs         `yaml:"nodes_443,omitempty"`
+	NodesDirect    NodeIDs         `yaml:"nodes_direct,omitempty"`
+	NodeOverrides  NodeOverrideMap `yaml:"node_overrides,omitempty"`
+	groupedNodes   []NodeEntry
+	defaultCertDir bool // distinguish inherited defaults from deliberately shared directories
 
 	// Machine enables machine mode: a single process manages all nodes
 	// bound to this machine on the panel. Nodes are discovered dynamically
@@ -149,7 +154,7 @@ type KernelOverride struct {
 //	  gogc: 50              # halve GC target → lower peak RSS, slightly more CPU
 type RuntimeConfig struct {
 	// GoMemLimit is a human-readable soft memory limit passed to runtime/debug.SetMemoryLimit.
-	// Valid suffixes: B, KiB, MiB, GiB, TiB.  Empty = no limit (default).
+	// Accepts bytes or decimal/binary K..T units. Empty restores the process default.
 	// Recommended starting point: set to ~80% of the machine's available RAM.
 	GoMemLimit string `yaml:"gomemlimit"`
 
@@ -186,7 +191,8 @@ type WSConfig struct {
 }
 
 type KernelConfig struct {
-	Type               string     `yaml:"type"` // "singbox" or "xray"
+	InstanceID         string     `yaml:"-" json:"-"` // Local identity for implicit standalone cache paths.
+	Type               string     `yaml:"type"`       // "singbox" or "xray"
 	ConfigDir          string     `yaml:"config_dir"`
 	LogLevel           string     `yaml:"log_level"`
 	AuditLog           string     `yaml:"audit_log"` // Deprecated: parsed for compatibility but never written locally.
@@ -372,13 +378,14 @@ type XrayPolicyConfig struct {
 }
 
 type CertConfig struct {
-	AutoTLS  bool   `yaml:"auto_tls"`
-	Domain   string `yaml:"domain"`
-	Email    string `yaml:"email"`
-	CertFile string `yaml:"cert_file"`
-	KeyFile  string `yaml:"key_file"`
-	CertDir  string `yaml:"cert_dir"`
-	HTTPPort int    `yaml:"http_port"` // port for HTTP-01 challenge (default: 80)
+	pemNodeID int    // runtime only, stable across changes to the static node count
+	AutoTLS   bool   `yaml:"auto_tls"`
+	Domain    string `yaml:"domain"`
+	Email     string `yaml:"email"`
+	CertFile  string `yaml:"cert_file"`
+	KeyFile   string `yaml:"key_file"`
+	CertDir   string `yaml:"cert_dir"`
+	HTTPPort  int    `yaml:"http_port"` // port for HTTP-01 challenge (default: 80)
 
 	// CertMode selects the TLS certificate strategy:
 	//   ""       - auto-detect: if CertFile is set → file; if AutoTLS → http; else none
@@ -405,21 +412,44 @@ type CertConfig struct {
 	KeyContent  string `yaml:"key_content,omitempty"`
 }
 
+// PEMDir isolates restart material without changing the inherited cert_dir
+// (also used for ACME storage). Explicit directories retain their layout.
+func (c CertConfig) PEMDir() string {
+	if c.CertDir != "" && c.pemNodeID > 0 {
+		return filepath.Join(c.CertDir, fmt.Sprintf("node-%d", c.pemNodeID))
+	}
+	return c.CertDir
+}
+
+// WithStorageFrom keeps local storage ownership across panel replacements.
+func (c CertConfig) WithStorageFrom(local CertConfig) CertConfig {
+	c.CertDir, c.pemNodeID = local.CertDir, local.pemNodeID
+	return c
+}
+
 type LogConfig struct {
 	Level  string `yaml:"level"`
 	Output string `yaml:"output"`
 }
 
 type RootConfig struct {
-	Instances []Config `yaml:"instances,omitempty"`
-	Config    `yaml:",inline"`
+	watcher    *Watcher
+	sourceHash [sha256.Size]byte
+	Instances  []Config `yaml:"instances,omitempty"`
+	Config     `yaml:",inline"`
 }
 
 func LoadRoot(path string) (*RootConfig, error) {
-	rc := &RootConfig{}
-
 	data, err := os.ReadFile(path)
-	if err == nil {
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read config file: %w", err)
+	}
+	return parseRootConfig(path, data)
+}
+
+func parseRootConfig(path string, data []byte) (*RootConfig, error) {
+	rc := &RootConfig{sourceHash: sha256.Sum256(data)}
+	if data != nil {
 		if err := yaml.Unmarshal(data, rc); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
 		}
@@ -430,8 +460,6 @@ func LoadRoot(path string) (*RootConfig, error) {
 			}
 			rc.Config = *legacy
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read config file: %w", err)
 	}
 
 	// In multi-instance mode, top-level settings (log, kernel, node, ws, etc.)
@@ -518,6 +546,12 @@ func (rc *RootConfig) setDefaultsFrom(baseDir string) {
 // and machine/node ID, so reordering instances in the YAML file doesn't cause
 // data directories to swap.
 func (rc *RootConfig) assignInstanceIDs() error {
+	standaloneCount := 0
+	for i := range rc.Instances {
+		if rc.Instances[i].IsStandalone() {
+			standaloneCount++
+		}
+	}
 	for i := range rc.Instances {
 		if rc.Instances[i].InstanceID != "" {
 			continue
@@ -525,6 +559,11 @@ func (rc *RootConfig) assignInstanceIDs() error {
 		id, err := rc.Instances[i].AutoInstanceID()
 		if err != nil {
 			return fmt.Errorf("instances[%d]: %w", i, err)
+		}
+		// Preserve the legacy data directory when there is only one local node.
+		if standaloneCount > 1 && rc.Instances[i].IsStandalone() {
+			digest := sha256.Sum256([]byte(rc.Instances[i].standaloneBinding()))
+			id += "-" + hex.EncodeToString(digest[:6])
 		}
 		rc.Instances[i].InstanceID = id
 	}
@@ -568,6 +607,7 @@ func (rc *RootConfig) NormalizeInstances() ([]*Config, error) {
 			return nil, err
 		}
 		rc.Config.InstanceID = id
+		rc.Config.Kernel.InstanceID = id
 		return []*Config{&rc.Config}, nil
 	}
 	out := make([]*Config, 0, len(rc.Instances))
@@ -580,6 +620,7 @@ func (rc *RootConfig) NormalizeInstances() ([]*Config, error) {
 			}
 			cfg.InstanceID = id
 		}
+		cfg.Kernel.InstanceID = cfg.InstanceID
 		out = append(out, &cfg)
 	}
 	return out, nil
@@ -589,15 +630,19 @@ func (rc *RootConfig) NormalizeInstances() ([]*Config, error) {
 // overrides. If the config file does not exist, a config is built entirely from
 // environment variables (useful for Docker deployment with -e flags).
 func Load(path string) (*Config, error) {
-	cfg := &Config{}
-
 	data, err := os.ReadFile(path)
-	if err == nil {
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read config file: %w", err)
+	}
+	return parseConfig(path, data)
+}
+
+func parseConfig(path string, data []byte) (*Config, error) {
+	cfg := &Config{}
+	if data != nil {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read config file: %w", err)
 	}
 
 	baseDir := configBaseDir(path)
@@ -889,6 +934,12 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 	}
 	if c.Cert.CertDir == "" {
 		c.Cert.CertDir = filepath.Join(c.Kernel.ConfigDir, "certs")
+		c.defaultCertDir = true
+		// The same managed node can be spelled panel.node_id or nodes[].
+		// Its restart material must stay scoped when its siblings disappear.
+		if !c.IsStandalone() && !c.IsMachineMode() && len(c.nodeEntries()) == 0 {
+			c.Cert.pemNodeID = c.Panel.NodeID
+		}
 	}
 	if c.Cert.HTTPPort == 0 {
 		c.Cert.HTTPPort = 80
@@ -1040,6 +1091,38 @@ func panelHost(raw string) string {
 		return ""
 	}
 	return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+}
+
+func (c *Config) standaloneBinding() string {
+	n := c.Standalone.Node
+	ip := strings.TrimSpace(n.ListenIP)
+	if ip == "" {
+		ip = "::"
+	}
+	if parsed := net.ParseIP(ip); parsed != nil {
+		ip = parsed.String()
+	}
+	return net.JoinHostPort(ip, strconv.Itoa(n.ServerPort))
+}
+
+var instanceIDPattern = regexp.MustCompile("^[A-Za-z0-9._:-]{1,64}$")
+
+// StableInstanceID identifies a running instance without changing the local
+// directory naming scheme. Credentials must never be part of its fingerprint.
+func (c *Config) StableInstanceID() string {
+	if id := strings.TrimSpace(os.Getenv("XBOARD_INSTANCE_ID")); instanceIDPattern.MatchString(id) {
+		return id
+	}
+	host, _ := os.Hostname()
+	fingerprint := host
+	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		if data, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(data)) != "" {
+			fingerprint = strings.TrimSpace(string(data))
+			break
+		}
+	}
+	digest := sha256.Sum256([]byte(fingerprint + "|" + host + "|" + c.Kernel.Type + "|" + c.InstanceID))
+	return "inst_" + hex.EncodeToString(digest[:6])
 }
 
 func (c *Config) AutoInstanceID() (string, error) {
@@ -1213,11 +1296,26 @@ func (c *Config) validate() error {
 	if c.Cert.AutoTLS && c.Cert.Domain == "" {
 		return fmt.Errorf("cert.domain is required when cert.auto_tls is enabled")
 	}
-	if c.Node.PushInterval < 0 {
-		return fmt.Errorf("node.push_interval must not be negative")
+	// Push/pull zero means inherit the panel's interval (or 60s if absent).
+	for _, interval := range []struct {
+		name    string
+		seconds int
+	}{
+		{"node.push_interval", c.Node.PushInterval}, {"node.pull_interval", c.Node.PullInterval},
+		{"node.track_interval", c.Node.TrackInterval}, {"node.device_report_interval", c.Node.DeviceReportInterval},
+		{"ws.discovery_interval", c.WS.DiscoveryInterval}, {"ws.status_interval", c.WS.StatusInterval},
+		{"ws.handshake_timeout", c.WS.HandshakeTimeout}, {"ws.read_timeout", c.WS.ReadTimeout},
+		{"ws.backoff_initial", c.WS.BackoffInitial}, {"ws.backoff_max", c.WS.BackoffMax},
+	} {
+		if interval.seconds < 0 || interval.seconds > 86400 {
+			return fmt.Errorf("%s must be between 0 and 86400 seconds", interval.name)
+		}
 	}
-	if c.Node.PullInterval < 0 {
-		return fmt.Errorf("node.pull_interval must not be negative")
+	if c.WS.BackoffInitial > c.WS.BackoffMax {
+		return fmt.Errorf("ws.backoff_initial must not exceed ws.backoff_max")
+	}
+	if c.HealthPort < 0 || c.HealthPort > 65535 {
+		return fmt.Errorf("health_port must be between 0 and 65535")
 	}
 	return nil
 }
@@ -1287,6 +1385,10 @@ func (c *Config) ExpandNodes() []*Config {
 		}
 		if nodeCfg.Cert.CertDir == "" {
 			nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
+		}
+		if c.defaultCertDir && (entry.Cert == nil || entry.Cert.CertDir == "") &&
+			nodeCfg.Cert.CertDir == c.Cert.CertDir {
+			nodeCfg.Cert.pemNodeID = entry.NodeID
 		}
 
 		result = append(result, &nodeCfg)
@@ -1373,6 +1475,8 @@ func ValidateStartupLayout(instances []*Config) error {
 	healthPorts := make(map[int]string)
 	configDirs := make(map[string]string)
 	nodeBindings := make(map[string]string)
+	cacheFiles := make(map[string]string)
+	existingFiles := make(map[os.FileInfo]string)
 	for _, instance := range instances {
 		if instance == nil {
 			continue
@@ -1385,33 +1489,140 @@ func ValidateStartupLayout(instances []*Config) error {
 			healthPorts[instance.HealthPort] = owner
 		}
 		if dir := strings.TrimSpace(instance.Kernel.ConfigDir); dir != "" {
+			dir = filepath.Clean(dir)
 			if other, ok := configDirs[dir]; ok && other != owner {
 				return fmt.Errorf("kernel config_dir %q is shared by %s and %s", dir, other, owner)
 			}
 			configDirs[dir] = owner
 		}
-		// Machine mode discovers nodes dynamically — skip static binding check,
-		// but still validate custom_config if set at the instance level.
-		if instance.IsMachineMode() {
-			if path := strings.TrimSpace(instance.Kernel.CustomConfig); path != "" {
-				if _, err := os.Stat(path); err != nil {
-					return fmt.Errorf("kernel.custom_config %q for %s: %w", path, owner, err)
-				}
-			}
-			continue
-		}
 		for _, node := range instance.ExpandNodes() {
-			binding := fmt.Sprintf("%s/%d", strings.TrimSpace(node.Panel.URL), node.Panel.NodeID)
-			if other, ok := nodeBindings[binding]; ok {
-				return fmt.Errorf("node binding %s is declared by both %s and %s", binding, other, owner)
-			}
-			nodeBindings[binding] = owner
-			if path := strings.TrimSpace(node.Kernel.CustomConfig); path != "" {
-				if _, err := os.Stat(path); err != nil {
-					return fmt.Errorf("kernel.custom_config %q for %s: %w", path, owner, err)
+			if !node.IsMachineMode() {
+				binding := fmt.Sprintf("%s/%d", strings.TrimRight(strings.TrimSpace(node.Panel.URL), "/"), node.Panel.NodeID)
+				if node.IsStandalone() {
+					binding = "standalone/" + node.standaloneBinding()
 				}
+				if other, ok := nodeBindings[binding]; ok {
+					return fmt.Errorf("node binding %s is declared by both %s and %s", binding, other, owner)
+				}
+				nodeBindings[binding] = owner
 			}
+			cachePath, err := startupCachePath(node)
+			if err != nil {
+				return fmt.Errorf("kernel.custom_config %q for %s: %w", node.Kernel.CustomConfig, owner, err)
+			}
+			if cachePath == "" {
+				continue
+			}
+			path, err := filepath.Abs(filepath.Clean(cachePath))
+			if err != nil {
+				return fmt.Errorf("cache path for %s: %w", owner, err)
+			}
+			if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+				path = filepath.Join(dir, filepath.Base(path))
+			}
+			label := fmt.Sprintf("%s/node-%d", owner, node.Panel.NodeID)
+			if other, ok := cacheFiles[path]; ok {
+				return fmt.Errorf("sing-box cache_file %q is shared by %s and %s", path, other, label)
+			}
+			if info, err := os.Stat(path); err == nil {
+				for prev, other := range existingFiles {
+					if os.SameFile(info, prev) {
+						return fmt.Errorf("sing-box cache_file %q is shared by %s and %s", path, other, label)
+					}
+				}
+				existingFiles[info] = label
+			}
+			cacheFiles[path] = label
 		}
 	}
 	return nil
+}
+
+// SingBoxCachePath is shared by startup validation and the renderer.
+// Legacy overrides can share ConfigDir without sharing their cache files.
+func SingBoxCachePath(cacheDir string, nodeID int, instanceID string) string {
+	if nodeID > 0 {
+		return filepath.Join(cacheDir, fmt.Sprintf("cache-node-%d.db", nodeID))
+	}
+	key := strings.TrimSpace(instanceID)
+	if key == "" {
+		key = "standalone"
+	}
+	if !safeCacheKey.MatchString(key) {
+		digest := sha256.Sum256([]byte(key))
+		key = hex.EncodeToString(digest[:8])
+	}
+	return filepath.Join(cacheDir, fmt.Sprintf("cache-%s.db", key))
+}
+
+var safeCacheKey = regexp.MustCompile("^[A-Za-z0-9._-]{1,128}$")
+
+// Mirror mergeCustomSingbox: custom experimental replaces the generated
+// section. Panel routes can enable Geo at any later sync, so reserve their
+// prospective cache paths before the first handshake.
+func startupCachePath(node *Config) (string, error) {
+	k := node.Kernel
+	id := node.Panel.NodeID
+	if node.IsStandalone() {
+		id = 0
+	}
+	implicit := SingBoxCachePath(k.ConfigDir, id, node.InstanceID)
+	if k.CustomConfig != "" {
+		data, err := os.ReadFile(k.CustomConfig)
+		if err != nil {
+			return "", err
+		}
+		var raw map[string]any
+		if strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
+			err = json.Unmarshal(data, &raw)
+		} else {
+			err = yaml.Unmarshal(data, &raw)
+		}
+		if err != nil {
+			return "", err
+		}
+		if exp, ok := raw["experimental"]; ok && k.Type == "singbox" {
+			section, _ := exp.(map[string]any)
+			cache, _ := section["cache_file"].(map[string]any)
+			enabled, _ := cache["enabled"].(bool)
+			if !enabled {
+				return "", nil
+			}
+			path, _ := cache["path"].(string)
+			if path == "" {
+				path = implicit
+			}
+			return path, nil
+		}
+	}
+	if k.Type != "singbox" || node.IsMachineMode() {
+		return "", nil
+	}
+	if node.IsStandalone() && !hasStandaloneGeo(node.Standalone.Node) {
+		return "", nil
+	}
+	return implicit, nil
+}
+
+func hasStandaloneGeo(node StandaloneNodeConfig) bool {
+	hasPrefix := func(values []string, prefix string) bool {
+		for _, value := range values {
+			if strings.HasPrefix(value, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, r := range node.Routes {
+		if hasPrefix(r.Match, "geoip:") || hasPrefix(r.Match, "geosite:") {
+			return true
+		}
+	}
+	for _, r := range node.CustomRouteRules {
+		if hasPrefix(r.Match.IPCIDRs, "geoip:") || hasPrefix(r.Match.SourceCIDRs, "geoip:") ||
+			hasPrefix(r.Match.Domains, "geosite:") || hasPrefix(r.Match.DomainSuffixes, "geosite:") {
+			return true
+		}
+	}
+	return false
 }

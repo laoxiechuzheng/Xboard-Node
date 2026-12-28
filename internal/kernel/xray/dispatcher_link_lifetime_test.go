@@ -220,7 +220,7 @@ func TestLimitDispatcherDispatchLinkReleasedOnWriterClose(t *testing.T) {
 	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if !ld.trackLink(ctx, link, linkIdentity{email: email, sourceIP: "1.1.1.1", isTCP: true}, cancel) {
+	if ld.trackLink(ctx, link, linkIdentity{email: email, sourceIP: "1.1.1.1", isTCP: true}, cancel) == nil {
 		t.Fatal("admitted link refused")
 	}
 	if link.Reader != (nopReader{}) {

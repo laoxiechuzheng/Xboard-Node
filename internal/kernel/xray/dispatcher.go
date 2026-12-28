@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"reflect"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,10 +59,10 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 		return orig, nil
 	}
 	ld := &LimitDispatcher{
-		inner:      orig,
-		innerDisp:  inner,
-		limitedIPs: make(map[string]map[string]int),
-		links:      make(map[string]map[*liveLink]struct{}),
+		inner:     orig,
+		innerDisp: inner,
+		ledger:    new(UserIPLedger),
+		links:     make(map[string]map[*liveLink]struct{}),
 	}
 	globalLimitDispatcher.Store(ld)
 	nlog.Core().Debug("xray: limit dispatcher installed")
@@ -86,10 +85,12 @@ type LimitDispatcher struct {
 	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
 	innerDisp routing.Dispatcher // same object, typed as Dispatcher
 
-	// limitedUsers: users with device limit > 0, protected by mu.
-	// Needs deterministic IP ordering for kick decisions.
 	mu           sync.RWMutex
-	limitedIPs   map[string]map[string]int         // email → sourceIP → refcount
+	ledger       *UserIPLedger
+	identities   map[int]admissionIdentity                 // immutable after publication
+	publication  uint64                                    // sequence under mu, shared by all changes in one install
+	userPlans    atomic.Pointer[map[int]admissionIdentity] // lock-free lookup inside the UID lock
+	closed       bool
 	deviceLimits map[string]int                    // email → max devices
 	emailToUID   map[string]int                    // email → panel user ID; nil until configured
 	credentials  map[string]string                 // email → credential the user must present (see credentialFor)
@@ -97,28 +98,9 @@ type LimitDispatcher struct {
 	links        map[string]map[*liveLink]struct{} // email → live dispatched links
 	audit        *auditLogger
 
-	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
-	// Each entry is *ipCounter{ips sync.Map}.
-	unlimitedIPs sync.Map // email → *ipCounter
-
-	connCount atomic.Int64 // total active connections tracked by dispatcher
-}
-
-// ipCounter tracks IPs for unlimited users without any lock.
-type ipCounter struct {
-	ips sync.Map // sourceIP → *atomic.Int64 (refcount)
-}
-
-// aliveIPs returns a snapshot of distinct IPs.
-func (ic *ipCounter) aliveIPs() map[string]bool {
-	result := make(map[string]bool)
-	ic.ips.Range(func(key, _ interface{}) bool {
-		if rv, ok := ic.ips.Load(key); ok && rv.(*atomic.Int64).Load() > 0 {
-			result[key.(string)] = true
-		}
-		return true
-	})
-	return result
+	connCount atomic.Int64          // this generation only, for draining
+	copies    map[int]*copyObserver // guarded by mu, includes recently removed users
+	pending   atomic.Int64
 }
 
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
@@ -129,10 +111,14 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 		return nil, err
 	}
 
+	if id.copies != nil {
+		defer id.copies.TaskFinished()
+		ctx = context.WithValue(ctx, sharedRealityTaskKey, id.copies)
+	}
 	link, err := d.innerDisp.Dispatch(ctx, dest)
 	if err != nil {
-		if id.email != "" && id.isTCP {
-			d.delConn(id.email, id.sourceIP)
+		if id.release != nil {
+			id.release()
 		}
 		return nil, err
 	}
@@ -140,12 +126,10 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 	if id.email != "" {
 		// The outbound side runs on its own goroutine behind pipes, so
 		// interrupting this link's pipes is enough to tear it down.
-		if !d.trackLink(ctx, link, id, nil) {
+		if d.trackLink(ctx, link, id, nil) == nil {
 			return nil, errUserRevoked(id.email)
 		}
-		if audit := d.auditLog(); audit != nil {
-			audit.LogAccepted(id.email, id.sourceIP, dest)
-		}
+		id.audit.record()
 	}
 	return link, nil
 }
@@ -156,24 +140,27 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 		return err
 	}
 
-	if id.email != "" {
-		// The link reads and writes the client connection directly (VLESS
-		// Vision, REALITY), where Interrupt is a no-op: revoking cancels the
-		// context the outbound runs under instead. cancel is only called on
-		// revocation; the context ends with the connection's parent context.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		if !d.trackLink(ctx, link, id, cancel) {
-			return errUserRevoked(id.email)
-		}
+	if id.email == "" {
+		return d.innerDisp.DispatchLink(ctx, dest, link)
 	}
+
+	if id.copies != nil {
+		defer id.copies.TaskFinished()
+		ctx = context.WithValue(ctx, sharedRealityTaskKey, id.copies)
+	}
+	// A successful call may return before the asynchronous outbound finishes.
+	// Do not defer cancel: XUDP outlives this call.
+	ctx, cancel := context.WithCancel(ctx)
+	live := d.trackLink(ctx, link, id, cancel)
+	if live == nil {
+		return errUserRevoked(id.email)
+	}
+	// Synchronous outbounds can block for the whole connection lifetime.
+	id.audit.record()
 	if err := d.innerDisp.DispatchLink(ctx, dest, link); err != nil {
+		live.release()
+		cancel()
 		return err
-	}
-	if id.email != "" {
-		if audit := d.auditLog(); audit != nil {
-			audit.LogAccepted(id.email, id.sourceIP, dest)
-		}
 	}
 	return nil
 }
@@ -184,6 +171,10 @@ type linkIdentity struct {
 	cred     string // credential the session authenticated with (see accountCredential), "" if unknown
 	sourceIP string
 	isTCP    bool
+	release  func()
+	audit    *acceptedAudit
+	copies   *copyObserver
+	grant    uint64
 }
 
 func errUserRevoked(email string) error {
@@ -202,7 +193,7 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	id := linkIdentity{
 		email:    si.User.Email,
 		cred:     accountCredential(si.User.Account),
-		sourceIP: si.Source.Address.IP().String(),
+		sourceIP: normalizeSourceIP(si.Source.Address.IP().String()),
 		isTCP:    dest.Network == net.Network_TCP,
 	}
 
@@ -210,13 +201,37 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	// stopped here once the user was removed or its UUID replaced.
 	d.mu.RLock()
 	admitted := d.admitsLocked(id.email, id.cred)
+	ledger, uid, limit := d.ledger, d.emailToUID[id.email], d.deviceLimits[id.email]
+	identity := d.identities[uid]
+	id.grant = identity.grant
+	if d.emailToUID != nil {
+		identity.plans = &d.userPlans
+	}
+	logger := d.audit
+	// A root reservation covers the gap between the authorization check
+	// and task.Run registering native copies. Shared REALITY already
+	// observes its entire Process call and all nested tasks.
+	if admitted && ctx.Value(sharedRealityTaskKey) == nil {
+		id.copies = d.copies[uid]
+		if id.copies != nil {
+			id.copies.TaskStarted()
+		}
+	}
 	d.mu.RUnlock()
 	if !admitted {
 		nlog.Core().Debug("xray: refusing dispatch of removed user", "email", id.email)
 		return linkIdentity{}, errUserRevoked(id.email)
 	}
 
-	if d.checkDeviceLimit(id.email, id.sourceIP, id.isTCP) {
+	id.audit = logger.snapshotUser(auditUser{ID: uid, UUID: identity.uuid}, id.sourceIP, dest)
+	id.release = ledger.admit(uid, identity, id.sourceIP, id.isTCP, limit)
+	if id.release == nil {
+		if id.copies != nil {
+			id.copies.TaskFinished()
+		}
+		if _, current := identity.current(uid); !current {
+			return linkIdentity{}, errUserRevoked(id.email)
+		}
 		nlog.Core().Debug("xray: device limit exceeded", "email", id.email, "ip", id.sourceIP)
 		return linkIdentity{}, errors.New("device limit exceeded for " + id.email)
 	}
@@ -228,6 +243,9 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 // user is admitted, so nothing is rejected during startup.
 // Must be called with mu held.
 func (d *LimitDispatcher) admitsLocked(email, cred string) bool {
+	if d.closed {
+		return false
+	}
 	if d.emailToUID == nil {
 		return true
 	}
@@ -307,14 +325,16 @@ func (l *liveLink) endOne() {
 // ends finishing, its context ending, or kill.
 func (l *liveLink) release() {
 	l.mu.Lock()
+	// A synchronous error or kick must not return while a competing
+	// context callback is still unregistering this link. All callers
+	// release the dispatcher lock before invoking release or kill.
+	defer l.mu.Unlock()
 	if l.released {
-		l.mu.Unlock()
 		return
 	}
 	l.released = true
 	stop := l.stopWatch
 	l.stopWatch = nil
-	l.mu.Unlock()
 	if stop != nil {
 		stop()
 	}
@@ -357,7 +377,7 @@ func killLinks(links []*liveLink) {
 // device-limit state when the link ends, and interrupt the link when its user
 // is removed. It re-checks admission under the same lock UpdateLimits sweeps
 // with, so a dispatch racing a removal cannot survive it; a link that is no
-// longer admitted is torn down and false is returned.
+// longer admitted is torn down and nil is returned.
 //
 // A link stays indexed (and counted) until the first of:
 //   - DispatchLink (cancel != nil): its Writer, the downlink to the client,
@@ -371,23 +391,19 @@ func killLinks(links []*liveLink) {
 //     never close the Writer (SS2022's singbridge). XUDP links are dispatched
 //     under a timeout-only context their outbound outlives, so they rely on
 //     their ends only.
-func (d *LimitDispatcher) trackLink(ctx context.Context, link *transport.Link, id linkIdentity, cancel context.CancelFunc) bool {
+func (d *LimitDispatcher) trackLink(ctx context.Context, link *transport.Link, id linkIdentity, cancel context.CancelFunc) *liveLink {
 	d.connCount.Add(1)
 
 	live := &liveLink{cred: id.cred, cancel: cancel}
 	live.onRelease = func() {
 		d.unregisterLink(id.email, live)
-		if id.isTCP {
-			d.delConn(id.email, id.sourceIP)
+		if id.release != nil {
+			id.release()
 		}
 		d.connCount.Add(-1)
 	}
 	live.open.Store(1)
-	live.writer = &closeTrackingWriter{
-		Writer:  link.Writer,
-		onClose: live.endOne,
-	}
-	link.Writer = live.writer
+	live.writer = trackDownlink(ctx, link, live.endOne)
 	if downlink, ok := link.Reader.(*pipe.Reader); ok && cancel == nil {
 		live.open.Store(2)
 		link.Reader = &downlinkReader{Reader: downlink, onDone: live.endOne}
@@ -396,6 +412,9 @@ func (d *LimitDispatcher) trackLink(ctx context.Context, link *transport.Link, i
 
 	d.mu.Lock()
 	admitted := d.admitsLocked(id.email, id.cred)
+	if id.grant != 0 && d.identities[d.emailToUID[id.email]].grant != id.grant {
+		admitted = false
+	}
 	if admitted {
 		if d.links == nil {
 			d.links = make(map[string]map[*liveLink]struct{})
@@ -410,12 +429,12 @@ func (d *LimitDispatcher) trackLink(ctx context.Context, link *transport.Link, i
 	d.mu.Unlock()
 	if !admitted {
 		live.kill()
-		return false
+		return nil
 	}
 	if !session.TimeoutOnlyFromContext(ctx) {
 		live.watch(ctx)
 	}
-	return true
+	return live
 }
 
 func (d *LimitDispatcher) unregisterLink(email string, live *liveLink) {
@@ -492,6 +511,7 @@ func (d *LimitDispatcher) Start() error {
 }
 
 func (d *LimitDispatcher) Close() error {
+	d.ResetConns()
 	if c, ok := d.inner.(interface{ Close() error }); ok {
 		return c.Close()
 	}
@@ -512,7 +532,44 @@ func (d *LimitDispatcher) Close() error {
 // kernel installs the new set after removing the old account and before
 // adding the new one, so they belong to the old account.
 func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits map[string]int, credentials map[string]string) {
+	identities := make(map[int]admissionIdentity, len(emailToUID)/2)
+	for key, uid := range emailToUID {
+		email := userEmail(uid)
+		identity := identities[uid]
+		identity.plan = deviceLimits[email]
+		if key != email {
+			identity.uuid = key
+		}
+		identities[uid] = identity
+	}
+	d.installUsers(emailToUID, deviceLimits, credentials, identities)
+}
+
+func (d *LimitDispatcher) installUsers(emailToUID map[string]int, deviceLimits map[string]int, credentials map[string]string, identities map[int]admissionIdentity) {
 	d.mu.Lock()
+	// The caller builds fresh maps for each install. A grant survives only
+	// consecutive snapshots with the same owner. A plan version also
+	// requires an unchanged limit, so an unrelated update cannot starve it.
+	d.publication++
+	for uid, next := range identities {
+		next.grant, next.version = d.publication, d.publication
+		if prev, ok := d.identities[uid]; ok && prev.uuid == next.uuid {
+			next.grant = prev.grant
+			if prev.plan == next.plan {
+				next.version = prev.version
+			}
+		}
+		identities[uid] = next
+	}
+	d.identities = identities
+	if d.copies == nil {
+		d.copies = make(map[int]*copyObserver, len(identities))
+	}
+	for _, uid := range emailToUID {
+		if d.copies[uid] == nil {
+			d.copies[uid] = &copyObserver{generation: &d.pending}
+		}
+	}
 	var rekeyed map[string]bool
 	for email, old := range d.credentials {
 		if old != "" && credentials[email] != old {
@@ -525,6 +582,11 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits m
 	d.emailToUID = emailToUID
 	d.deviceLimits = deviceLimits
 	d.credentials = credentials
+	// Publish the same immutable grant table under a fresh pointer on every
+	// install. Never point at d.identities itself: it changes on the next swap.
+	if !d.closed {
+		d.userPlans.Store(&identities)
+	}
 	revoked := d.collectRevokedLocked(rekeyed)
 	d.mu.Unlock()
 
@@ -542,13 +604,6 @@ func (d *LimitDispatcher) setCredentialFunc(credentialOf func(uuid string) strin
 	d.mu.Unlock()
 }
 
-// credentialFunc returns the function set by setCredentialFunc, or nil.
-func (d *LimitDispatcher) credentialFunc() func(uuid string) string {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.credentialOf
-}
-
 func (d *LimitDispatcher) SetAuditLogger(a *auditLogger) {
 	d.mu.Lock()
 	d.audit = a
@@ -562,209 +617,22 @@ func (d *LimitDispatcher) auditLog() *auditLogger {
 	return a
 }
 
+// Stop admission before detaching links. Releasing a retired generation must
+// never erase another generation's references or reset a live atomic count.
 func (d *LimitDispatcher) ResetConns() {
 	d.mu.Lock()
-	d.limitedIPs = make(map[string]map[string]int)
-	d.links = make(map[string]map[*liveLink]struct{})
+	d.closed = true
+	d.userPlans.Store(nil)
+	victims := d.collectRevokedLocked(nil)
 	d.mu.Unlock()
-
-	// Clear unlimited IPs
-	d.unlimitedIPs.Range(func(key, _ interface{}) bool {
-		d.unlimitedIPs.Delete(key)
-		return true
-	})
-
-	d.connCount.Store(0)
+	killLinks(victims)
 }
 
-// GetConnectionState returns dispatcher-tracked alive IPs and connection count.
-// Traffic bytes are intentionally left to xray's built-in stats pipeline.
-func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool, connCount int) {
+func (d *LimitDispatcher) GetConnectionState() (map[int]map[string]bool, int) {
 	d.mu.RLock()
-	// Deep-copy the snapshots: both maps are mutated in place by other
-	// goroutines, so iterating shared references after releasing the lock
-	// races with writers ("concurrent map iteration and map write").
-	emailToUID := make(map[string]int, len(d.emailToUID))
-	for email, uid := range d.emailToUID {
-		emailToUID[email] = uid
-	}
-	limitedIPs := make(map[string]map[string]int, len(d.limitedIPs))
-	for email, ips := range d.limitedIPs {
-		ipCopy := make(map[string]int, len(ips))
-		for ip, ref := range ips {
-			ipCopy[ip] = ref
-		}
-		limitedIPs[email] = ipCopy
-	}
+	ledger := d.ledger
 	d.mu.RUnlock()
-
-	aliveIPs = make(map[int]map[string]bool)
-
-	// Collect IPs from limited users (under RLock snapshot).
-	for email, ipsMap := range limitedIPs {
-		uid := emailToUID[email]
-		if uid == 0 {
-			continue
-		}
-		ipSet := make(map[string]bool, len(ipsMap))
-		for ip := range ipsMap {
-			ipSet[ip] = true
-		}
-		if len(ipSet) > 0 {
-			aliveIPs[uid] = ipSet
-		}
-	}
-
-	// Collect IPs from unlimited users (lock-free).
-	d.unlimitedIPs.Range(func(key, value interface{}) bool {
-		email := key.(string)
-		uid := emailToUID[email]
-		if uid == 0 {
-			return true
-		}
-		ic := value.(*ipCounter)
-		if ips := ic.aliveIPs(); len(ips) > 0 {
-			// Merge with limited IPs if any
-			if existing, ok := aliveIPs[uid]; ok {
-				for ip := range ips {
-					existing[ip] = true
-				}
-			} else {
-				aliveIPs[uid] = ips
-			}
-		}
-		return true
-	})
-
-	connCount = int(d.connCount.Load())
-	return
-}
-
-// ─── Internal helpers ───────────────────────────────────────────────────────
-
-// checkDeviceLimit enforces per-user device limits.
-// Fast path: unlimited users use lock-free sync.Map.
-// Slow path: limited users use RWMutex with deterministic IP ordering.
-func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
-	d.mu.RLock()
-	limit, hasLimit := d.deviceLimits[email]
-	d.mu.RUnlock()
-
-	// Fast path: no device limit — use lock-free sync.Map.
-	if !hasLimit || limit <= 0 {
-		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
-			ic := v.(*ipCounter)
-
-			// Increment IP refcount atomically.
-			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
-			rv.(*atomic.Int64).Add(1)
-		}
-		return false
-	}
-
-	// Slow path: user has device limit — need deterministic ordering.
-	d.mu.RLock()
-	ips := d.limitedIPs[email]
-	if ips != nil && ips[sourceIP] > 0 {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			// Re-check under the write lock: delConn may have deleted the
-			// per-user map between the read-lock snapshot and this write,
-			// which would panic on assignment into a nil map.
-			if ips := d.limitedIPs[email]; ips != nil {
-				ips[sourceIP]++
-			}
-			d.mu.Unlock()
-		}
-		return false
-	}
-
-	if ips != nil && len(ips) < limit {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			if d.limitedIPs[email] == nil {
-				d.limitedIPs[email] = make(map[string]int)
-			}
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-	d.mu.RUnlock()
-
-	// Over limit — need write lock for deterministic check.
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	// Re-check under write lock.
-	ips = d.limitedIPs[email]
-	if ips == nil {
-		ips = make(map[string]int)
-		d.limitedIPs[email] = ips
-	}
-
-	if ips[sourceIP] > 0 {
-		if isTCP {
-			ips[sourceIP]++
-		}
-		return false
-	}
-
-	if len(ips) < limit {
-		if isTCP {
-			ips[sourceIP]++
-		}
-		return false
-	}
-
-	// Over limit — deterministic: allow lowest IPs lexicographically.
-	ipList := make([]string, 0, len(ips)+1)
-	for ip := range ips {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			if isTCP {
-				ips[sourceIP]++
-			}
-			return false
-		}
-	}
-	return true
-}
-
-// delConn decrements the IP refcount when a connection closes.
-func (d *LimitDispatcher) delConn(email, sourceIP string) {
-	// Check if this is an unlimited user first (lock-free).
-	if v, ok := d.unlimitedIPs.Load(email); ok {
-		ic := v.(*ipCounter)
-		if rv, ok := ic.ips.Load(sourceIP); ok {
-			counter := rv.(*atomic.Int64)
-			if counter.Add(-1) <= 0 {
-				ic.ips.Delete(sourceIP)
-			}
-		}
-		return
-	}
-
-	// Limited user — use write lock.
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if ips, ok := d.limitedIPs[email]; ok {
-		ips[sourceIP]--
-		if ips[sourceIP] <= 0 {
-			delete(ips, sourceIP)
-		}
-		if len(ips) == 0 {
-			delete(d.limitedIPs, email)
-		}
-	}
+	return ledger.snapshot()
 }
 
 type closeTrackingWriter struct {

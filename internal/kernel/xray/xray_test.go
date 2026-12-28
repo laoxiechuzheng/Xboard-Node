@@ -3,7 +3,6 @@ package xray
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -48,6 +47,11 @@ func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatche
 	x.instance = inst
 	x.limitDispatcher = ld
 	x.users = users
+	x.statsUsers = make(statsKeys)
+	x.statsUsers.add(users)
+	if ld != nil {
+		ld.ledger = &x.ledger
+	}
 	x.cumTraffic = make(map[int][2]int64)
 	x.running.Store(true)
 	return x, mgr
@@ -63,17 +67,13 @@ func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
 	email1 := userEmail(1)
 	email2 := userEmail(2)
 	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil)
-	ld.mu.Lock()
-	ld.limitedIPs[email1] = map[string]int{"1.1.1.1": 1}
-	ld.mu.Unlock()
-	ref := &atomic.Int64{}
-	ref.Store(1)
-	ic := &ipCounter{}
-	ic.ips.Store("2.2.2.2", ref)
-	ld.unlimitedIPs.Store(email2, ic)
-	ld.connCount.Store(7)
-
 	x, mgr := newStatsBackedXray(t, users, ld)
+	for range 4 {
+		ld.testReserve(email1, "1.1.1.1")
+	}
+	for range 3 {
+		ld.testReserve(email2, "2.2.2.2")
+	}
 	up1 := mustRegisterCounter(t, mgr, counterName(1, "uplink"))
 	down1 := mustRegisterCounter(t, mgr, counterName(1, "downlink"))
 	up2 := mustRegisterCounter(t, mgr, counterName(2, "uplink"))
@@ -162,7 +162,6 @@ func TestXraySetSpeedLimitFuncUsesPatchedCorePath(t *testing.T) {
 	}
 }
 
-
 func TestXrayCapabilities(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	caps := x.Capabilities()
@@ -173,7 +172,6 @@ func TestXrayCapabilities(t *testing.T) {
 		t.Fatalf("unexpected force-close xray capabilities: %+v", caps)
 	}
 }
-
 
 func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 	inst := new(xrayCore.Instance)
@@ -189,7 +187,6 @@ func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 		t.Fatal("expected patched bandwidth feature to receive user limiter")
 	}
 }
-
 
 func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	inst := new(xrayCore.Instance)
@@ -213,7 +210,6 @@ func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	}
 }
 
-
 func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 	inst := new(xrayCore.Instance)
 	bm := featurebandwidth.New()
@@ -228,7 +224,6 @@ func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 		t.Fatal("expected fallback limiter derived from user speed")
 	}
 }
-
 
 func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray", DeviceLimitEnforce: true})
@@ -281,7 +276,6 @@ func TestUpdateDispatcherLimitsDeviceLimitEnforce(t *testing.T) {
 	users := []model.UserSpec{{ID: 1, UUID: "11111111-1111-1111-1111-111111111111", DeviceLimit: 2}}
 
 	ldOff := &LimitDispatcher{
-		limitedIPs:   make(map[string]map[string]int),
 		deviceLimits: make(map[string]int),
 		emailToUID:   make(map[string]int),
 	}
@@ -295,7 +289,6 @@ func TestUpdateDispatcherLimitsDeviceLimitEnforce(t *testing.T) {
 	}
 
 	ldOn := &LimitDispatcher{
-		limitedIPs:   make(map[string]map[string]int),
 		deviceLimits: make(map[string]int),
 		emailToUID:   make(map[string]int),
 	}

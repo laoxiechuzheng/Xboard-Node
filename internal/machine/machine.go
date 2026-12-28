@@ -5,6 +5,7 @@ package machine
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -22,6 +23,7 @@ type nodeHandle struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	mailbox *controlplane.NodeMailbox
+	svc     *service.Service
 }
 
 // Orchestrator manages all nodes bound to a panel machine. It:
@@ -33,8 +35,11 @@ type Orchestrator struct {
 	cfg    *config.Config
 	client *panel.Client // machine-level client (no node_id)
 
-	mu    sync.Mutex
-	nodes map[int]*nodeHandle // node_id → handle
+	discoverMu   sync.Mutex
+	rediscoverCh chan struct{}
+	mu           sync.Mutex
+	expected     int
+	nodes        map[int]*nodeHandle // node_id → handle
 
 	// Per-node mailbox keyed by node_id. Shared WS events are aggregated here
 	// and each node service drains the latest state when ready.
@@ -45,10 +50,6 @@ type Orchestrator struct {
 	// Shared WS client (nil when WS is disabled).
 	ws       *panel.WSClient
 	wsCancel context.CancelFunc
-
-	// runCtx is stored from Run() so that onWSEvent can trigger rediscover
-	// for sync.nodes events without blocking the main loop.
-	runCtx context.Context
 
 	pullInterval time.Duration
 	pushInterval time.Duration
@@ -62,23 +63,29 @@ func New(cfg *config.Config) *Orchestrator {
 		MachineID: cfg.Machine.MachineID,
 	}
 	return &Orchestrator{
-		cfg:       cfg,
-		client:    panel.NewClient(panelCfg),
-		nodes:     make(map[int]*nodeHandle),
-		mailboxes: make(map[int]*controlplane.NodeMailbox),
-		statuses:  make(map[int]chan<- controlplane.StatusChange),
+		cfg:          cfg,
+		rediscoverCh: make(chan struct{}, 1),
+		client:       panel.NewClient(panelCfg),
+		nodes:        make(map[int]*nodeHandle),
+		mailboxes:    make(map[int]*controlplane.NodeMailbox),
+		statuses:     make(map[int]chan<- controlplane.StatusChange),
 	}
 }
 
 // Run is the main loop. It blocks until ctx is cancelled.
 func (o *Orchestrator) Run(ctx context.Context) error {
-	o.runCtx = ctx
-	nodesResp, err := o.client.GetMachineNodes()
+	nodesResp, err := o.client.GetMachineNodesContext(ctx)
 	if err != nil {
 		return fmt.Errorf("initial node discovery: %w", err)
 	}
 
+	if err := panel.ValidateMachineNodes(nodesResp.Nodes); err != nil {
+		return fmt.Errorf("initial node discovery: %w", err)
+	}
 	o.applyIntervals(nodesResp.BaseConfig)
+	o.mu.Lock()
+	o.expected = len(nodesResp.Nodes)
+	o.mu.Unlock()
 	nlog.Core().Info(fmt.Sprintf("machine %d: discovered %d nodes",
 		o.cfg.Machine.MachineID, len(nodesResp.Nodes)))
 
@@ -102,11 +109,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			o.stopAll()
 			return nil
 
+		case <-o.rediscoverCh:
+			o.rediscover(ctx)
 		case <-discoveryTicker.C:
 			o.rediscover(ctx)
 
 		case <-statusTicker.C:
-			o.reportMachineStatus()
+			o.reportMachineStatus(ctx)
 		}
 	}
 }
@@ -115,7 +124,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	o.mu.Lock()
-	if _, exists := o.nodes[mn.ID]; exists {
+	if _, exists := o.nodes[mn.ID]; exists || mn.ID <= 0 || ctx.Err() != nil {
 		o.mu.Unlock()
 		return
 	}
@@ -123,12 +132,13 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	nodeCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	mb := controlplane.NewNodeMailbox()
-	o.nodes[mn.ID] = &nodeHandle{cancel: cancel, done: done, mailbox: mb}
-	o.mu.Unlock()
+	h := &nodeHandle{cancel: cancel, done: done, mailbox: mb}
+	o.nodes[mn.ID] = h
 
 	o.eventsMu.Lock()
 	o.mailboxes[mn.ID] = mb
 	o.eventsMu.Unlock()
+	o.mu.Unlock()
 
 	nodeCfg := o.cfg.ExpandMachineNode(mn.ID, mn.Type)
 
@@ -137,7 +147,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	// Pre-fetch node config to detect transport-based kernel requirements.
 	// If the transport (e.g. xhttp) is incompatible with the configured kernel
 	// (e.g. singbox), auto-switch to the required kernel for this node.
-	if cfgSnapshot, err := perNodeClient.GetConfig(); err == nil && cfgSnapshot != nil {
+	if cfgSnapshot, err := perNodeClient.GetConfigContext(nodeCtx); err == nil && cfgSnapshot != nil {
 		if resolved := model.ResolveKernelForTransport(cfgSnapshot.Network, nodeCfg.Kernel.Type); resolved != nodeCfg.Kernel.Type {
 			nlog.Core().Info(fmt.Sprintf("machine: auto-switching kernel for node %d (%s→%s, transport=%s)",
 				mn.ID, nodeCfg.Kernel.Type, resolved, cfgSnapshot.Network))
@@ -159,19 +169,29 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	// the node mailbox + status channel to the Service.
 	nodeID := mn.ID
 	registerFn := func(st chan<- controlplane.StatusChange) *controlplane.NodeMailbox {
-		o.registerNode(nodeID, st)
+		o.mu.Lock()
+		if o.nodes[nodeID] == h {
+			o.eventsMu.Lock()
+			o.statuses[nodeID] = st
+			o.eventsMu.Unlock()
+		}
+		o.mu.Unlock()
 		return mb
 	}
 
 	cp := controlplane.NewMachinePanelControlPlane(perNodeClient, nodeCfg.Kernel, push, registerFn)
 	svc := service.NewWithControlPlane(nodeCfg, cp)
+	o.mu.Lock()
+	h.svc = svc
+	o.mu.Unlock()
 
 	nlog.Core().Info(fmt.Sprintf("machine: starting node %d (%s/%s)",
 		mn.ID, mn.Type, mn.Name))
 
 	go func() {
 		defer close(done)
-		defer o.unregisterNode(mn.ID)
+		defer o.unregisterNode(mn.ID, h)
+		defer cancel()
 		if err := svc.Run(nodeCtx); err != nil {
 			nlog.Core().Error("machine node exited with error",
 				"node_id", mn.ID, "error", err)
@@ -186,19 +206,15 @@ func (o *Orchestrator) stopNode(nodeID int) {
 		o.mu.Unlock()
 		return
 	}
-	delete(o.nodes, nodeID)
 	o.mu.Unlock()
-
-	o.eventsMu.Lock()
-	delete(o.mailboxes, nodeID)
-	o.eventsMu.Unlock()
-
 	nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", nodeID))
 	h.cancel()
 	<-h.done
 }
 
 func (o *Orchestrator) stopAll() {
+	o.discoverMu.Lock()
+	defer o.discoverMu.Unlock()
 	o.mu.Lock()
 	handles := make(map[int]*nodeHandle, len(o.nodes))
 	for id, h := range o.nodes {
@@ -222,18 +238,28 @@ func (o *Orchestrator) stopAll() {
 // ─── Node discovery ──────────────────────────────────────────────────────
 
 func (o *Orchestrator) rediscover(ctx context.Context) {
-	nodesResp, err := o.client.GetMachineNodes()
+	o.discoverMu.Lock()
+	defer o.discoverMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	nodesResp, err := o.client.GetMachineNodesContext(ctx)
 	if err != nil {
 		nlog.Core().Warn("machine node discovery failed", "error", err)
 		return
 	}
 
+	if err := panel.ValidateMachineNodes(nodesResp.Nodes); err != nil {
+		nlog.Core().Warn("machine: invalid discovery snapshot, retaining existing nodes")
+		return
+	}
 	wanted := make(map[int]panel.MachineNode, len(nodesResp.Nodes))
 	for _, n := range nodesResp.Nodes {
 		wanted[n.ID] = n
 	}
 
 	o.mu.Lock()
+	o.expected = len(wanted)
 	var toRemove []int
 	for id := range o.nodes {
 		if _, ok := wanted[id]; !ok {
@@ -253,9 +279,9 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 
 // ─── Machine status reporting ────────────────────────────────────────────
 
-func (o *Orchestrator) reportMachineStatus() {
+func (o *Orchestrator) reportMachineStatus(ctx context.Context) {
 	s := monitor.Collect()
-	if err := o.client.ReportMachineStatus(
+	if err := o.client.ReportMachineStatusContext(ctx,
 		s.CPU,
 		[2]uint64{s.MemTotal, s.MemUsed},
 		[2]uint64{s.SwapTotal, s.SwapUsed},
@@ -269,7 +295,7 @@ func (o *Orchestrator) reportMachineStatus() {
 // ─── WS mux ─────────────────────────────────────────────────────────────
 
 func (o *Orchestrator) tryStartWS(ctx context.Context) {
-	hs, err := o.client.Handshake()
+	hs, err := o.client.HandshakeContext(ctx)
 	if err != nil {
 		nlog.Core().Warn("machine ws handshake failed, REST only", "error", err)
 		return
@@ -279,7 +305,13 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 		return
 	}
 
+	hostname, _ := os.Hostname()
 	wsCfg := panel.WSClientConfig{
+		InstanceID:       o.cfg.StableInstanceID(),
+		Hostname:         hostname,
+		AgentVersion:     o.cfg.AgentVersion,
+		CoreType:         o.cfg.Kernel.Type,
+		CoreVersion:      service.ConfiguredCoreVersion(o.cfg.Kernel.Type),
 		StatusInterval:   time.Duration(o.cfg.WS.StatusInterval) * time.Second,
 		HandshakeTimeout: time.Duration(o.cfg.WS.HandshakeTimeout) * time.Second,
 		ReadTimeout:      time.Duration(o.cfg.WS.ReadTimeout) * time.Second,
@@ -308,10 +340,17 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 // onWSEvent routes a WS event to the correct node's channel.
 // sync.nodes is a machine-level event that triggers immediate rediscovery.
 func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
+	o.routeWSEvent(event, controlplane.TranslateWSEvent)
+}
+
+func (o *Orchestrator) routeWSEvent(event panel.WSEvent, translate func(panel.WSEvent, config.KernelConfig) (controlplane.Event, error)) {
 	// sync.nodes is a machine-level event, not per-node
 	if event.Type == panel.WSEventSyncNodes {
 		nlog.Core().Info("machine received sync.nodes, triggering immediate rediscovery")
-		go o.rediscover(o.runCtx)
+		select {
+		case o.rediscoverCh <- struct{}{}:
+		default:
+		}
 		return
 	}
 
@@ -321,13 +360,8 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 		return
 	}
 
-	translated, err := controlplane.TranslateWSEvent(event, o.cfg.Kernel)
-	if err != nil {
-		nlog.Core().Warn("machine ws event translation failed",
-			"type", event.Type, "node_id", nodeID, "error", err)
-		return
-	}
-
+	// Bind the receipt to this node generation before translation can block
+	// on custom configuration I/O. A replacement never inherits old callbacks.
 	o.eventsMu.RLock()
 	mailbox, ok := o.mailboxes[nodeID]
 	o.eventsMu.RUnlock()
@@ -335,11 +369,43 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 		nlog.Core().Debug("machine ws event for unknown node", "node_id", nodeID, "type", event.Type)
 		return
 	}
+	seq := mailbox.Reserve(controlplane.EventType(event.Type))
+	translated, err := translate(event, o.cfg.Kernel)
+	translated.Received = seq
+	if event.Type != panel.WSEventSyncUserKick && event.IsCurrent != nil && !event.IsCurrent() {
+		return
+	}
+	if err != nil {
+		nlog.Core().Warn("machine ws event translation failed",
+			"type", event.Type, "node_id", nodeID)
+	}
+
+	if err != nil && translated.Reset == nil {
+		mailbox.RequestReconcile()
+		return
+	}
 	mailbox.Apply(translated)
 }
 
 // onWSStatus broadcasts WS connectivity changes to all registered nodes.
 func (o *Orchestrator) onWSStatus(status panel.WSStatusChange) {
+	if status.NeedsRediscovery {
+		select {
+		case o.rediscoverCh <- struct{}{}:
+		default:
+		}
+		return
+	}
+	if status.NeedsResync {
+		o.eventsMu.RLock()
+		for id, mb := range o.mailboxes {
+			if status.NodeID == 0 || id == status.NodeID {
+				mb.RequestReconcile()
+			}
+		}
+		o.eventsMu.RUnlock()
+		return
+	}
 	change := controlplane.StatusChange{Connected: status.Connected}
 	o.eventsMu.RLock()
 	defer o.eventsMu.RUnlock()
@@ -352,13 +418,13 @@ func (o *Orchestrator) onWSStatus(status panel.WSStatusChange) {
 	}
 }
 
-func (o *Orchestrator) registerNode(nodeID int, st chan<- controlplane.StatusChange) {
-	o.eventsMu.Lock()
-	o.statuses[nodeID] = st
-	o.eventsMu.Unlock()
-}
-
-func (o *Orchestrator) unregisterNode(nodeID int) {
+func (o *Orchestrator) unregisterNode(nodeID int, h *nodeHandle) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.nodes[nodeID] != h {
+		return
+	}
+	delete(o.nodes, nodeID)
 	o.eventsMu.Lock()
 	delete(o.mailboxes, nodeID)
 	delete(o.statuses, nodeID)
@@ -366,11 +432,11 @@ func (o *Orchestrator) unregisterNode(nodeID int) {
 }
 
 func (o *Orchestrator) applyIntervals(bc panel.MachineBaseConfig) {
-	o.pullInterval = time.Duration(bc.PullInterval) * time.Second
+	o.pullInterval = time.Duration(min(max(bc.PullInterval, 0), 86400)) * time.Second
 	if o.pullInterval < 30*time.Second {
 		o.pullInterval = 60 * time.Second
 	}
-	o.pushInterval = time.Duration(bc.PushInterval) * time.Second
+	o.pushInterval = time.Duration(min(max(bc.PushInterval, 0), 86400)) * time.Second
 	if o.pushInterval < 10*time.Second {
 		o.pushInterval = 60 * time.Second
 	}
@@ -403,4 +469,38 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 	// Route through the WS client's pending-report path so machine-mode
 	// reports get the same coalescing and retry guarantees as single-node mode.
 	p.ws.SendDeviceReportForNode(p.nodeID, devices)
+}
+
+func (p *machineNodePush) TrySendDeviceReport(devices map[int][]string) bool {
+	return p.ws != nil && p.ws.TrySendDeviceReportForNode(p.nodeID, devices)
+}
+
+// HealthCounts includes failed starts that have already released their handle
+// and will be recreated by the next successful discovery.
+func (o *Orchestrator) HealthCounts() (running, waiting, failed, wsConnected int) {
+	o.mu.Lock()
+	services := make([]*service.Service, 0, len(o.nodes))
+	for _, h := range o.nodes {
+		services = append(services, h.svc)
+	}
+	failed = max(0, o.expected-len(services))
+	o.mu.Unlock()
+	for _, svc := range services {
+		if svc == nil {
+			waiting++
+			continue
+		}
+		started, ws := svc.Health()
+		if ws {
+			wsConnected++
+		}
+		if started {
+			running++
+		} else if svc.Degraded() {
+			failed++
+		} else {
+			waiting++
+		}
+	}
+	return
 }

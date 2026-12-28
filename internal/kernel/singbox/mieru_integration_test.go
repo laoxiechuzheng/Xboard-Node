@@ -25,7 +25,7 @@ func TestMieruLastUserRejoin(t *testing.T) {
 		for _, mode := range []string{"RemoveAdd", "UpdateUsers"} {
 			t.Run(transport+"/"+mode, func(t *testing.T) {
 				port := mieruBindPort(t, transport, 0)
-				node := &model.NodeSpec{Protocol: "mieru", NodeID: 7, ServerPort: port, Transport: transport}
+				node := &model.NodeSpec{ListenIP: "127.0.0.1", Protocol: "mieru", NodeID: 7, ServerPort: port, Transport: transport}
 				user := model.UserSpec{ID: 42, UUID: "00000000-0000-4000-8000-000000000042"}
 				users := []model.UserSpec{user}
 				audit := &hysteria2AuditCapture{}

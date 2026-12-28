@@ -150,7 +150,15 @@ func (r inboundRouter) RouteConnection(ctx context.Context, conn net.Conn, metad
 		_ = conn.Close()
 		return net.ErrClosed
 	}
-	return r.Router.RouteConnection(ctx, conn, metadata)
+	// Match the legacy synchronous API while retaining the Ex completion
+	// callback even if the inbound context is canceled during shutdown.
+	done := make(chan struct{})
+	r.routeStream(ctx, conn, metadata, func(error) { close(done) })
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	return nil
 }
 
 func (r inboundRouter) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
@@ -168,7 +176,18 @@ func (r inboundRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, met
 		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
 		return
 	}
-	r.Router.RouteConnectionEx(ctx, conn, metadata, onClose)
+	r.routeStream(ctx, conn, metadata, onClose)
+}
+
+// ConnRelay invokes its completion callback after both copy goroutines
+// have published their counters. Close alone can run earlier, including
+// when the other direction or a forced kick interrupts the socket.
+func (r inboundRouter) routeStream(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	if !r.tracker.beginCopy() {
+		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
+		return
+	}
+	r.Router.RouteConnectionEx(ctx, conn, metadata, N.OnceClose(N.AppendClose(onClose, func(error) { r.tracker.endCopy() })))
 }
 
 func (r inboundRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
